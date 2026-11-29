@@ -4,6 +4,7 @@ namespace App\Services;
 
 use App\Models\SaldoHistory;
 use App\Models\SaldoUser;
+use App\Models\TransactionInvoice;
 use App\Models\TransactionProduct;
 use App\Models\TransactionUser;
 use Carbon\Carbon;
@@ -33,7 +34,14 @@ use Throwable;
  * }|array{
  *     status: 'success',
  *     transactions: Collection<int, TransactionUser|stdClass>,
- *     counts: array{all: int, paid: int, pending_payment: int, waiting_seller: int, done: int},
+ *     counts: array{
+ *         all: int,
+ *         paid: int,
+ *         pending_payment: int,
+ *         waiting_seller: int,
+ *         done: int,
+ *         expired: int
+ *     },
  *     pagination: array{current_page: int, last_page: int, per_page: int, total: int, from: int|null, to: int|null}
  * }
  */
@@ -99,6 +107,10 @@ class TransactionService
                 : $this->applyStatusFilter(clone $baseTransactions, 'pending_payment')->count('transaction_users.id'),
             'waiting_seller' => $this->applyStatusFilter(clone $baseTransactions, 'waiting_seller')->count('transaction_users.id'),
             'done' => $this->applyStatusFilter(clone $baseTransactions, 'done')->count('transaction_users.id'),
+            // Kedaluwarsa adalah riwayat per toko seperti `paid`, bukan antrean bayar per invoice,
+            // jadi dihitung per baris agar sama dengan jumlah kartu dan pagination-nya.
+            'expired' => $this->applyStatusFilter(clone $baseTransactions, 'expired')
+                ->count('transaction_users.id'),
         ];
 
         if ($user_type == 'buyer' && ($filters['status'] ?? 'all') == 'pending_payment') {
@@ -471,6 +483,12 @@ class TransactionService
         if ($status == 'done') {
             return $query->where('transaction_invoices.status', 'done')
                 ->where('transaction_users.status', 'done');
+        }
+
+        // `transaction_users.status` invoice kedaluwarsa tetap `approved_seller`, jadi hanya status
+        // invoice yang membedakannya dari pesanan yang menunggu seller.
+        if ($status == 'expired') {
+            return $query->where('transaction_invoices.status', TransactionInvoice::STATUS_EXPIRED);
         }
 
         return $query;

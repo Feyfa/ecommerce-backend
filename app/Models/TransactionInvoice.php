@@ -12,6 +12,16 @@ class TransactionInvoice extends Model
 {
     use HasFactory, HasUuids;
 
+    // --- Status invoice ---
+    // Belum dibayar dan masih bisa dibayar sampai `expired_at`.
+    public const STATUS_PENDING = 'pending';
+
+    // Sudah dibayar lewat simulasi pembayaran VA.
+    public const STATUS_DONE = 'done';
+
+    // Lewat batas bayar tanpa pembayaran; tidak pernah berubah menjadi `done`.
+    public const STATUS_EXPIRED = 'expired';
+
     protected $table = 'transaction_invoices';
 
     protected $fillable = [
@@ -36,6 +46,7 @@ class TransactionInvoice extends Model
     protected $casts = [
         'alamat_buyer_latitude' => 'float',
         'alamat_buyer_longitude' => 'float',
+        'stock_restored_at' => 'datetime',
     ];
 
     /**

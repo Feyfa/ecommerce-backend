@@ -24,6 +24,8 @@ class OutboxRecorderService
 
     public const SOURCE_CHECKOUT_STOCK_CHANGED = 'checkout.stock_changed';
 
+    public const SOURCE_TRANSACTION_EXPIRED = 'transaction.expired_stock_restored';
+
     public const SOURCE_COMPANY_UPDATED = 'company.updated';
 
     public const SOURCE_CLERK_NAME_CHANGED = 'clerk.name_changed';

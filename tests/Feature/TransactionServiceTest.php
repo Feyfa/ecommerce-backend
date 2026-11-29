@@ -102,6 +102,53 @@ class TransactionServiceTest extends TestCase
     }
 
     /**
+     * Memastikan invoice kedaluwarsa keluar dari antrean bayar dan muncul di filter `expired`.
+     *
+     * @return void Buyer melihat satu baris per toko seperti riwayat, dan seller hanya barisnya.
+     */
+    public function test_expired_invoices_have_their_own_filter_and_count(): void
+    {
+        // --- step 1 - kedaluwarsakan invoice dua toko - start ---
+        $fixture = $this->createMultiStoreInvoiceFixture();
+        $fixture['invoice']->update(['status' => TransactionInvoice::STATUS_EXPIRED]);
+
+        $service = app(TransactionService::class);
+        $buyerId = $fixture['buyer']->id;
+        // --- step 1 - kedaluwarsakan invoice dua toko - end ---
+
+        // --- step 2 - periksa tampilan buyer - start ---
+        $expired = $service->getTransaction($buyerId, 'buyer', ['status' => 'expired']);
+        $pending = $service->getTransaction($buyerId, 'buyer', ['status' => 'pending_payment']);
+
+        $this->assertSame(2, $expired['counts']['expired']);
+        $this->assertSame(0, $expired['counts']['pending_payment']);
+        $this->assertSame(0, $expired['counts']['waiting_seller']);
+        $this->assertCount(2, $expired['transactions']);
+        $this->assertSame(
+            [TransactionInvoice::STATUS_EXPIRED],
+            $expired['transactions']->pluck('invoice_status')->unique()->values()->all(),
+        );
+        $this->assertCount(0, $pending['transactions']);
+        // --- step 2 - periksa tampilan buyer - end ---
+
+        // --- step 3 - periksa tampilan seller - start ---
+        /** @var string $sellerId */
+        $sellerId = TransactionUser::where('transaction_invoice_id', $fixture['invoice']->id)
+            ->value('user_id_seller');
+        $sellerExpired = $service->getTransaction($sellerId, 'seller', ['status' => 'expired']);
+        $sellerWaiting = $service->getTransaction(
+            $sellerId,
+            'seller',
+            ['status' => 'waiting_seller'],
+        );
+
+        $this->assertSame(1, $sellerExpired['counts']['expired']);
+        $this->assertCount(1, $sellerExpired['transactions']);
+        $this->assertCount(0, $sellerWaiting['transactions']);
+        // --- step 3 - periksa tampilan seller - end ---
+    }
+
+    /**
      * Keeps regular empty pagination nullable and pending invoice pagination zero-based.
      *
      * @return void Empty buyer and seller lists retain their existing count and pagination shapes.
@@ -116,7 +163,14 @@ class TransactionServiceTest extends TestCase
             $response = $service->getTransaction($user->id, $perspective);
             $this->assertSame('success', $response['status']);
             $this->assertCount(0, $response['transactions']);
-            $this->assertSame(['all' => 0, 'paid' => 0, 'pending_payment' => 0, 'waiting_seller' => 0, 'done' => 0], $response['counts']);
+            $this->assertSame([
+                'all' => 0,
+                'paid' => 0,
+                'pending_payment' => 0,
+                'waiting_seller' => 0,
+                'done' => 0,
+                'expired' => 0,
+            ], $response['counts']);
             $this->assertSame(['current_page' => 1, 'last_page' => 1, 'per_page' => 5, 'total' => 0, 'from' => null, 'to' => null], $response['pagination']);
         }
         // --- step 1 - verify empty regular buyer and seller pagination - end ---

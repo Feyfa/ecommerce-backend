@@ -14,6 +14,7 @@ use GuzzleHttp\Handler\MockHandler;
 use GuzzleHttp\HandlerStack;
 use GuzzleHttp\Psr7\Request;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\Log;
 use Mockery\MockInterface;
 use Tests\TestCase;
 
@@ -253,6 +254,109 @@ class PaymentControllerTest extends TestCase
         $this->assertSame('pending', $invoice->fresh()->status);
         $this->postJson('/api/payment/simulate/charge-virtual-account', $input)->assertOk()->assertJsonPath('message', 'Success Charge Virtual Account');
         $this->assertSame('done', $invoice->fresh()->status);
+    }
+
+    /**
+     * Confirms an invoice expired while Xendit was processing never becomes done.
+     *
+     * @return void The scheduler already returned the stock, so the payment is rejected and logged.
+     */
+    public function test_simulation_does_not_pay_an_invoice_expired_during_the_provider_call(): void
+    {
+        // --- step 1 - Expire the invoice while the fake provider runs - start ---
+        $user = User::factory()->create();
+        $this->actingAs($user);
+        $invoice = $this->invoice($user);
+        Log::spy();
+
+        $this->mock(XenditService::class, function (MockInterface $mock) use ($invoice): void {
+            $mock->shouldReceive('simulateVirtualAccountFixed')->once()->andReturnUsing(
+                function () use ($invoice): array {
+                    $invoice->update(['status' => TransactionInvoice::STATUS_EXPIRED]);
+
+                    return ['status' => 'success'];
+                },
+            );
+        });
+        // --- step 1 - Expire the invoice while the fake provider runs - end ---
+
+        // --- step 2 - Simulate the payment - start ---
+        $response = $this->postJson(
+            '/api/payment/simulate/charge-virtual-account',
+            ['payment_slug' => 'bca', 'payment_account' => '001234'],
+        );
+        // --- step 2 - Simulate the payment - end ---
+
+        // --- step 3 - Check the invoice stayed expired - start ---
+        $response->assertStatus(400)
+            ->assertJsonPath('message', 'Nomor Virtual Account Ini Sudah Expired');
+        $this->assertSame(TransactionInvoice::STATUS_EXPIRED, $invoice->fresh()->status);
+        Log::shouldHaveReceived('critical')->once();
+        // --- step 3 - Check the invoice stayed expired - end ---
+    }
+
+    /**
+     * Confirms a simulation that finds the invoice already paid by another request still succeeds.
+     *
+     * @return void The invoice stays done and nothing is logged as critical.
+     */
+    public function test_simulation_accepts_an_invoice_paid_by_another_request(): void
+    {
+        // --- step 1 - Pay the invoice while the fake provider runs - start ---
+        $user = User::factory()->create();
+        $this->actingAs($user);
+        $invoice = $this->invoice($user);
+        Log::spy();
+
+        $this->mock(XenditService::class, function (MockInterface $mock) use ($invoice): void {
+            $mock->shouldReceive('simulateVirtualAccountFixed')->once()->andReturnUsing(
+                function () use ($invoice): array {
+                    $invoice->update(['status' => TransactionInvoice::STATUS_DONE]);
+
+                    return ['status' => 'success'];
+                },
+            );
+        });
+        // --- step 1 - Pay the invoice while the fake provider runs - end ---
+
+        // --- step 2 - Simulate the payment and check the result - start ---
+        $this->postJson(
+            '/api/payment/simulate/charge-virtual-account',
+            ['payment_slug' => 'bca', 'payment_account' => '001234'],
+        )->assertOk()->assertJsonPath('message', 'Success Charge Virtual Account');
+
+        $this->assertSame(TransactionInvoice::STATUS_DONE, $invoice->fresh()->status);
+        Log::shouldNotHaveReceived('critical');
+        // --- step 2 - Simulate the payment and check the result - end ---
+    }
+
+    /**
+     * Confirms an invoice already expired by the scheduler is not sent to the provider.
+     *
+     * @return void Only pending invoices are payable, so the lookup reports it as not found.
+     */
+    public function test_simulation_ignores_an_invoice_expired_by_the_scheduler(): void
+    {
+        // --- step 1 - Prepare an invoice the scheduler already expired - start ---
+        // setUp() mocks Xendit with shouldNotReceive, so a provider call fails this test.
+        $user = User::factory()->create();
+        $this->actingAs($user);
+        $invoice = $this->invoice($user);
+        $invoice->update(['status' => TransactionInvoice::STATUS_EXPIRED]);
+        // --- step 1 - Prepare an invoice the scheduler already expired - end ---
+
+        // --- step 2 - Simulate the payment - start ---
+        $response = $this->postJson(
+            '/api/payment/simulate/charge-virtual-account',
+            ['payment_slug' => 'bca', 'payment_account' => '001234'],
+        );
+        // --- step 2 - Simulate the payment - end ---
+
+        // --- step 3 - Check the invoice stayed expired - start ---
+        $response->assertStatus(400)
+            ->assertJsonPath('message', 'Nomor Virtual Account Tidak Ditemukan');
+        $this->assertSame(TransactionInvoice::STATUS_EXPIRED, $invoice->fresh()->status);
+        // --- step 3 - Check the invoice stayed expired - end ---
     }
 
     /**
