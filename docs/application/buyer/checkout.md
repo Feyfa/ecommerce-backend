@@ -508,6 +508,11 @@ to trust PostgreSQL while the asynchronous search projection catches up. See
 [Buyer Belanja](belanja.md) for the projection contract and
 [Transactional Outbox](../../architecture/outbox.md) for recovery operations.
 
+Stock is decremented before the buyer pays. If the invoice is not paid by
+`expired_at`, `transaction:expire` marks it `expired` and adds the stock back
+about five minutes later. See
+[Transaction](../transaction.md#invoice-expiry).
+
 ## Known Decisions
 
 - Checkout APIs are authenticated with Clerk-backed API auth.

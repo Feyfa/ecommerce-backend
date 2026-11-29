@@ -34,6 +34,14 @@ class Kernel extends ConsoleKernel
             ->command('withdrawal:check')
             ->everyMinute()
             ->withoutOverlapping(10);
+
+        // Invoice yang tidak dibayar menahan stok yang dipotong saat checkout. Run per menit
+        // mengembalikan stok itu paling lambat sekitar satu menit setelah masa tenggang habis.
+        // Mutex kedaluwarsa setelah 10 menit agar proses yang mati tidak menghentikannya selamanya.
+        $schedule
+            ->command('transaction:expire')
+            ->everyMinute()
+            ->withoutOverlapping(10);
     }
 
     /**

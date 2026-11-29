@@ -284,15 +284,37 @@ Important columns:
 - `payment_account`: payment account or virtual account number.
 - `payment_reference`: external payment reference, such as from Xendit.
 - `price`: total invoice price.
-- `status`: invoice status.
-- `expired_at`: payment expiration time.
+- `status`: invoice status: `pending` (unpaid), `done` (paid), or `expired`
+  (unpaid past its deadline). An `expired` invoice never becomes `done`.
+- `expired_at`: payment expiration time, in Asia/Jakarta without a time zone.
+- `stock_restored_at`: when `transaction:expire` returned the invoice's stock.
+  It stays null for an invoice that is not expired, and for an invoice that was
+  already past its deadline when migration
+  `2026_11_29_000001_add_stock_restored_at_to_transaction_invoices_table` ran.
 
 Indexes:
 
 - `user_id_buyer` for loading buyer invoices.
 - `status` for invoice status filters.
 - `expired_at` for expiration checks.
+- `status, expired_at` (`transaction_invoices_expiry_due_index`) for the
+  `transaction:expire` scheduler.
 - `payment_method, payment_slug, payment_account, status` for payment callback or payment lookup flows.
+
+Notes:
+
+- Checkout reduces product stock before payment. Before TOK-89 nothing acted on
+  `expired_at`, so an unpaid invoice stayed `pending` and kept that stock
+  forever.
+- The TOK-89 migration marked every `pending` invoice already past
+  `expired_at` as `expired` **without** returning its stock. Sellers set stock
+  as an absolute number, so a seller who had already corrected the stock would
+  otherwise end up with more stock than physical goods. These invoices keep a
+  null `stock_restored_at`.
+- The migration compares `expired_at` with the PHP clock in Asia/Jakarta, not
+  SQL `NOW()`, because a PostgreSQL session can use UTC.
+- Rolling the migration back removes the column and index but keeps `expired`
+  invoices expired. Their virtual accounts are already expired at Xendit.
 
 ### transaction_users
 
