@@ -67,7 +67,7 @@ Required query parameter:
 
 Optional query parameters:
 
-- `status_filter`: `all`, `paid`, `pending_payment`, `waiting_seller`, or `done`.
+- `status_filter`: `all`, `paid`, `pending_payment`, `waiting_seller`, `done`, or `expired`.
 - `search`: text search keyword.
 - `sort`: `newest` or `oldest`.
 - `page`: page number.
@@ -148,7 +148,8 @@ Successful response:
     "paid": 0,
     "pending_payment": 0,
     "waiting_seller": 0,
-    "done": 0
+    "done": 0,
+    "expired": 0
   },
   "pagination": {
     "current_page": 1,
@@ -214,9 +215,60 @@ waiting_seller
 done
   -> transaction_invoices.status = done
   -> transaction_users.status = done
+
+expired
+  -> transaction_invoices.status = expired
 ```
 
 Frontend buyer `Semua` currently sends `paid`, so pending payments are not mixed into the default paid transaction history.
+
+`expired` is history, not a payment queue, so it returns one row per seller
+transaction with normal pagination, and `counts.expired` counts those rows. Only
+`pending_payment` groups a buyer's rows by invoice. An expired invoice keeps
+`transaction_users.status = approved_seller`, so the invoice status is the only
+thing that separates it from a paid order waiting for the seller.
+
+## Invoice Expiry
+
+Checkout reduces product stock before payment and gives the invoice an
+`expired_at` deadline, the next full hour about 24 hours later. Before TOK-89
+nothing acted on that deadline: an unpaid invoice stayed `pending` and its stock
+was never returned.
+
+`php artisan transaction:expire {--limit=}` runs every minute through the
+scheduler (`withoutOverlapping(10)`), implemented by
+`app/Services/TransactionExpiryService.php`:
+
+1. Skips with a warning while `transaction_invoices.stock_restored_at` does not
+   exist. Deploy does not run migrations; without this guard the scheduler could
+   return stock for old invoices before the migration marks them.
+2. Selects up to `transaction.expire_batch_size` (100) `pending` invoices whose
+   `expired_at` is older than `transaction.expire_grace_minutes` (5), oldest
+   first. The cutoff uses the PHP clock in Asia/Jakarta, like `expired_at`.
+3. For each invoice, in its own database transaction:
+   - locks the invoice row and re-checks that it is still `pending` and due;
+   - adds the summed `transaction_products.total` back to each product's stock
+     with an atomic increment, including soft-deleted products;
+   - records a buyer catalog sync in the outbox with source
+     `transaction.expired_stock_restored`;
+   - sets `status = expired` and `stock_restored_at`.
+
+A failure is logged as `error` and the invoice is retried on the next run;
+other invoices in the batch continue. The re-check after the lock means a second
+run, or a payment that finished first, never returns the stock twice.
+
+The grace period covers the payment simulation, which checks `expired_at` before
+calling Xendit and then waits up to 25 seconds for an answer. The simulation
+also only marks a still-`pending` invoice as `done`. Xendit is not asked whether
+a virtual account was paid, because a paid and an expired virtual account look
+the same there; see
+[Xendit](integrations/xendit.md#virtual-account-expiry).
+
+Invoices that were already past their deadline when migration
+`2026_11_29_000001_add_stock_restored_at_to_transaction_invoices_table` ran were
+marked `expired` without returning stock and keep a null `stock_restored_at`.
+Sellers set stock as an absolute number, so returning it could exceed the
+physical goods of a seller who had already corrected it.
 
 ## Search
 
@@ -314,8 +366,10 @@ Payment check: checkout creates `transaction_users` rows with the default
 status `approved_seller` while the invoice is still `pending`. The endpoint
 therefore checks the invoice itself. Hiding the approve button in the frontend
 does not stop a direct API call. The invoice is read without a lock because its
-only writer, the virtual account payment endpoint, moves it from `pending` to
-`done` and never back.
+writers only move it out of `pending`: the virtual account payment endpoint to
+`done`, and `transaction:expire` to `expired`. Neither moves a `done` invoice,
+and an `expired` invoice never becomes `done`, so an expired invoice can never
+be approved.
 
 Concurrency: the transaction row stays locked until the status and the credit
 commit. A second approval of the same row waits, then re-reads the row as

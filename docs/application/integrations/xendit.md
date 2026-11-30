@@ -163,14 +163,51 @@ invoice amounts to integers. Historical fractional invoice data is not audited
 by this change.
 
 Provider business failure retains HTTP 400 and the invoice status. Success marks
-the invoice `done` and returns `Success Charge Virtual Account`. Automated
+the invoice `done` and returns `Success Charge Virtual Account`, but only while
+the invoice is still `pending`. The update is conditional because
+`transaction:expire` may expire the invoice and return its stock while Xendit
+processes the simulation; an unconditional update would turn that `expired`
+invoice into `done` and sell the same stock twice. In that case the endpoint
+returns HTTP 400 `Nomor Virtual Account Ini Sudah Expired` and writes a
+`critical` log with the invoice ID, status, and payment reference. An invoice
+already marked `done` by another request still returns success. The expiry
+grace period in `config/transaction.php` is longer than the Xendit timeouts, so
+this race is not expected in practice. An invoice the scheduler has already
+expired is no longer `pending`, so the lookup returns
+`Nomor Virtual Account Tidak Ditemukan` before Xendit is called. Automated
 verification uses provider mocks; no live simulation or payment is performed.
 
 A simulation without a usable answer also returns HTTP 400 with the adapter's
 safe message and leaves the invoice `pending`. If Xendit processed the
 simulation but the answer was lost, the local invoice stays `pending` while the
 virtual account is already paid at Xendit. Nothing reconciles that state yet;
-the FVA paid webhook below is the intended fix.
+the FVA paid webhook below is the intended fix. Since TOK-89 such an invoice is
+also expired after its deadline and its stock is returned, because the
+application cannot tell it apart from an unpaid one (see below).
+
+## Virtual Account Expiry
+
+Checkout sends the invoice's `expired_at` as the VA `expiration_date`.
+`transaction:expire` expires local invoices on its own and does not ask Xendit
+first. A TOK-89 probe in Test Mode (29 Nov 2026, local business, two closed
+single-use Rp10.000 VAs) showed why:
+
+| Probe | Result |
+| --- | --- |
+| `GET /callback_virtual_accounts/external_id={id}` | 404 `CALLBACK_VIRTUAL_ACCOUNT_NOT_FOUND_ERROR` |
+| `GET /callback_virtual_accounts?external_id=` | 404 |
+| `GET /callback_virtual_accounts/{xendit_id}` | 200, but the Xendit ID is not stored |
+| Lookup after the VA was paid | `status: INACTIVE` |
+| Lookup after the VA expired | `status: INACTIVE` |
+| Simulated payment after expiry | 400 `CALLBACK_VIRTUAL_ACCOUNT_INACTIVE_ERROR`, "status is in EXPIRED" |
+| Simulated payment of a paid VA | 400, same code, "status is in PAID" |
+
+A lookup therefore cannot tell a paid VA from an expired one, and storing the
+Xendit ID would not change that. Xendit itself rejects payments after
+`expiration_date`. The remaining safeguards are the grace period in
+`config/transaction.php`, the row lock in `TransactionExpiryService`, and the
+conditional update in the simulation endpoint. See
+[Transaction](../transaction.md#invoice-expiry).
 
 ## Disbursement
 
