@@ -291,6 +291,16 @@ Important columns:
   It stays null for an invoice that is not expired, and for an invoice that was
   already past its deadline when migration
   `2026_11_29_000001_add_stock_restored_at_to_transaction_invoices_table` ran.
+- `provider_payment_id` (TOK-90): the Xendit payment ID from the webhook, or
+  the `product_id` from the Transactions API, recorded when the payment was
+  applied.
+- `paid_at` (TOK-90): when the confirmed payment made the invoice `done`.
+- `late_payment_refunded_at` (TOK-90): when a payment confirmed after expiry
+  was returned to the buyer's `saldo_refund`. It marks the invoice so the
+  refund happens once.
+- `payment_check_attempts`, `next_payment_check_at` (TOK-90): the schedule of
+  `transaction:check-payment`. Null `next_payment_check_at` means the invoice
+  becomes due 30 minutes after creation.
 
 Indexes:
 
@@ -299,6 +309,12 @@ Indexes:
 - `expired_at` for expiration checks.
 - `status, expired_at` (`transaction_invoices_expiry_due_index`) for the
   `transaction:expire` scheduler.
+- `status, next_payment_check_at` (`transaction_invoices_payment_check_due_index`)
+  for the `transaction:check-payment` claim.
+- `payment_reference` (`transaction_invoices_payment_reference_index`), because
+  the webhook and both safety nets find the invoice by the VA external ID.
+- Unique `provider_payment_id` (`transaction_invoices_provider_payment_unique`),
+  so one Xendit payment can never complete two invoices.
 - `payment_method, payment_slug, payment_account, status` for payment callback or payment lookup flows.
 
 Notes:
@@ -389,9 +405,12 @@ Important columns:
 - `id`: UUID primary key.
 - `user_id`: UUID reference to the user.
 - `transaction_user_id`: optional UUID reference to a seller transaction.
+- `transaction_invoice_id` (TOK-90): optional UUID reference to the expired
+  invoice of a `payment_refund` row.
 - `payment_user_id`: optional UUID reference to a withdrawal account.
-- `type`: balance movement type: `incoming`, `withdrawal`, or
-  `withdrawal_refund` for the balance returned after a failed withdrawal.
+- `type`: balance movement type: `incoming`, `withdrawal`,
+  `withdrawal_refund` for the balance returned after a failed withdrawal, or
+  `payment_refund` for a VA payment confirmed after its invoice expired.
 - `price`: movement amount.
 - `saldo_before`: balance before the movement.
 - `saldo_after`: balance after the movement.
@@ -403,6 +422,9 @@ Indexes:
 - `payment_user_id` for withdrawal-related balance history.
 - `created_at` for chronological reports.
 - `user_id, created_at` for user-specific chronological balance history.
+- Unique `transaction_invoice_id, type` (`saldo_histories_invoice_type_unique`),
+  the last guard against refunding one invoice twice. Older rows have a null
+  `transaction_invoice_id`, and nulls never conflict.
 
 ### saldo_withdrawals
 
@@ -448,6 +470,31 @@ Indexes:
 
 Rows are never deleted by the application. Withdrawals made before TOK-88 have
 no row here, and their history rows report `withdrawal_status: null`.
+
+### xendit_webhook_events
+
+Records each Xendit webhook that was processed (TOK-90). A row is written in
+the same transaction as the webhook's effect, so it exists only for webhooks
+whose processing committed. See
+[Xendit](../application/integrations/xendit.md#exactly-once-processing).
+
+Important columns:
+
+- `id`: UUID primary key.
+- `webhook_id`: the `webhook-id` header from Xendit.
+- `event_type`: `virtual_account_paid` or `disbursement`.
+- `external_id`: the VA or withdrawal external ID, for tracing.
+- `provider_id`: the Xendit payment or disbursement ID.
+- `outcome`: the processing result, for example `paid`, `already_paid`,
+  `completed`, or `not_found`.
+
+Indexes:
+
+- Unique `webhook_id`, so a redelivered webhook is recognised as a duplicate.
+- `external_id`.
+
+The raw payload is not stored, because it carries the sender's name and
+account number. The time columns are `timestamp` without time zone.
 
 ## Logical Relationships
 

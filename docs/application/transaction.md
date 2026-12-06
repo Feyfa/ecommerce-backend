@@ -242,10 +242,17 @@ scheduler (`withoutOverlapping(10)`), implemented by
 1. Skips with a warning while `transaction_invoices.stock_restored_at` does not
    exist. Deploy does not run migrations; without this guard the scheduler could
    return stock for old invoices before the migration marks them.
-2. Selects up to `transaction.expire_batch_size` (100) `pending` invoices whose
+2. Selects up to `transaction.expire_batch_size` (20) `pending` invoices whose
    `expired_at` is older than `transaction.expire_grace_minutes` (5), oldest
    first. The cutoff uses the PHP clock in Asia/Jakarta, like `expired_at`.
-3. For each invoice, in its own database transaction:
+3. Since TOK-90, asks the Xendit Transactions API about each VA invoice before
+   expiring it, without holding a lock during the request:
+   - paid: the invoice becomes `done` through
+     `VirtualAccountPaymentService::applyPaid()`, and its stock is not returned;
+   - unknown (timeout, 5xx, 4xx, pending payment, or another unusable answer):
+     the invoice waits for the next run;
+   - unpaid: the invoice continues to the next step.
+4. For each unpaid invoice, in its own database transaction:
    - locks the invoice row and re-checks that it is still `pending` and due;
    - adds the summed `transaction_products.total` back to each product's stock
      with an atomic increment, including soft-deleted products;
@@ -257,12 +264,14 @@ A failure is logged as `error` and the invoice is retried on the next run;
 other invoices in the batch continue. The re-check after the lock means a second
 run, or a payment that finished first, never returns the stock twice.
 
+The command prints `selected`, `expired`, `skipped` (changed after selection),
+`paid` (found paid at Xendit), and `unconfirmed` (no usable Xendit answer).
+
 The grace period covers the payment simulation, which checks `expired_at` before
-calling Xendit and then waits up to 25 seconds for an answer. The simulation
-also only marks a still-`pending` invoice as `done`. Xendit is not asked whether
-a virtual account was paid, because a paid and an expired virtual account look
-the same there; see
-[Xendit](integrations/xendit.md#virtual-account-expiry).
+calling Xendit and then waits up to 25 seconds for an answer. The check before
+expiry uses the Transactions API, because the virtual account endpoints show a
+paid and an expired virtual account the same way; see
+[Xendit](integrations/xendit.md#checks-before-expiry).
 
 Invoices that were already past their deadline when migration
 `2026_11_29_000001_add_stock_restored_at_to_transaction_invoices_table` ran were
@@ -366,10 +375,12 @@ Payment check: checkout creates `transaction_users` rows with the default
 status `approved_seller` while the invoice is still `pending`. The endpoint
 therefore checks the invoice itself. Hiding the approve button in the frontend
 does not stop a direct API call. The invoice is read without a lock because its
-writers only move it out of `pending`: the virtual account payment endpoint to
-`done`, and `transaction:expire` to `expired`. Neither moves a `done` invoice,
-and an `expired` invoice never becomes `done`, so an expired invoice can never
-be approved.
+writers only move it out of `pending`: `VirtualAccountPaymentService::applyPaid()`
+(called by the FVA paid webhook, `transaction:check-payment`, and the check
+before expiry) to `done`, and `transaction:expire` to `expired`. Neither moves a
+`done` invoice, and an `expired` invoice never becomes `done` (a late payment is
+returned to the buyer's balance instead), so an expired invoice can never be
+approved.
 
 Concurrency: the transaction row stays locked until the status and the credit
 commit. A second approval of the same row waits, then re-reads the row as
@@ -401,7 +412,7 @@ This lets buyer pages show a seller/company identity, while seller pages show th
 
 Transaction rows are created by the checkout flow after a Xendit virtual account is created.
 
-The transaction read API currently does not receive Xendit events directly. Payment status changes should eventually be synchronized by Xendit webhook endpoints. See `docs/application/integrations/xendit.md` for the broader Xendit integration notes and known webhook gap.
+The transaction read API does not receive Xendit events itself. Since TOK-90 the invoice becomes `done` through the FVA paid webhook, with `transaction:check-payment` and the check before `transaction:expire` as the safety net. The payment simulation endpoint no longer changes the invoice. See [Xendit](integrations/xendit.md#webhooks).
 
 ## Known Decisions
 

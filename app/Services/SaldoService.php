@@ -10,6 +10,7 @@ use Carbon\Carbon;
 use DB;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Collection;
+use Illuminate\Support\Str;
 use RuntimeException;
 
 /**
@@ -37,6 +38,9 @@ class SaldoService
 
     // Nominal pengurangan terkecil dalam rupiah, sama dengan minimum tarik saldo di controller.
     private const MINIMUM_DEDUCTION_AMOUNT = 1;
+
+    // Jenis riwayat untuk pembayaran VA yang dikembalikan karena invoice-nya sudah kedaluwarsa.
+    public const TYPE_PAYMENT_REFUND = 'payment_refund';
 
     /**
      * Mengambil saldo milik user berdasarkan ID.
@@ -256,6 +260,7 @@ class SaldoService
             'incoming' => 'Pemasukan Saldo',
             'withdrawal' => 'Penarikan Saldo',
             'withdrawal_refund' => 'Pengembalian Saldo',
+            self::TYPE_PAYMENT_REFUND => 'Pengembalian Pembayaran',
             default => 'Mutasi Saldo',
         };
         // --- step 2 - pilih judul mutasi - end ---
@@ -273,6 +278,7 @@ class SaldoService
                 'Pengembalian Penarikan Saldo Sebesar',
                 'Dari',
             ),
+            self::TYPE_PAYMENT_REFUND => $this->formatPaymentRefundDescription($history),
             default => 'Jenis mutasi saldo tidak dikenali.',
         };
         // --- step 3 - pilih deskripsi mutasi - end ---
@@ -323,6 +329,23 @@ class SaldoService
         $buyerName = $history->getAttribute('buyer_name');
 
         return "Pembelian Dari {$buyerName} - INV {$invoiceNumber}";
+    }
+
+    /**
+     * Menyusun keterangan pengembalian pembayaran yang merujuk ke invoice kedaluwarsa.
+     *
+     * @param  SaldoHistory  $history  Mutasi `payment_refund` yang merujuk invoice lewat
+     *                                 `transaction_invoice_id`.
+     *
+     * @return string Deskripsi untuk daftar dan detail.
+     */
+    private function formatPaymentRefundDescription(SaldoHistory $history): string
+    {
+        // Invoice dibaca dari kolom riwayat, karena pengembalian ini tidak punya transaksi seller.
+        /** @var string|null $invoiceId */
+        $invoiceId = $history->getAttribute('transaction_invoice_id');
+
+        return "Pembayaran Terlambat Untuk Invoice Kedaluwarsa - INV {$invoiceId}";
     }
 
     /**
@@ -541,6 +564,83 @@ class SaldoService
             'saldo_after' => $saldoBefore + $refundTotal,
         ]);
         // --- step 3 - buat riwayat pengembalian - end ---
+
+        return $saldoHistory->id;
+    }
+
+    /**
+     * Mengembalikan pembayaran VA yang terlambat tercatat ke saldo refund buyer.
+     *
+     * Kasus ini terjadi bila buyer membayar sebelum batas, tetapi semua jalur konfirmasi
+     * (webhook, retry, cron, dan cek sebelum expire) baru menangkapnya setelah invoice
+     * dikedaluwarsakan dan stoknya dikembalikan. Pesanan tidak dihidupkan lagi karena stok itu
+     * mungkin sudah dibeli orang lain. Uang buyer sudah ada di saldo Xendit perusahaan, jadi
+     * nominalnya masuk ke `saldo_refund` dan bisa ditarik buyer lewat tarik saldo.
+     *
+     * Harus dipanggil di dalam DB::transaction milik pemanggil, setelah row invoice dikunci dan
+     * status kedaluwarsanya dicek ulang. Unique `(transaction_invoice_id, type)` menolak riwayat
+     * kedua untuk invoice yang sama, sehingga pengembalian ganda gagal dan seluruh transaksi
+     * pemanggil di-rollback.
+     *
+     * @param  string  $user_id  ID buyer pemilik invoice.
+     * @param  string  $transaction_invoice_id  Invoice kedaluwarsa yang ternyata sudah dibayar.
+     * @param  int  $amount  Nominal yang dibayar buyer dalam rupiah bulat.
+     *
+     * @return string ID riwayat pengembalian yang baru dibuat.
+     *
+     * @throws \Illuminate\Database\Eloquent\ModelNotFoundException Jika row saldo tetap tidak ada
+     *                                                              setelah dibuat.
+     */
+    public function creditLatePaymentRefund(
+        string $user_id,
+        string $transaction_invoice_id,
+        int $amount,
+    ): string {
+        // --- step 1 - buat row saldo kosong bila belum ada - start ---
+        // Buyer yang belum pernah berjualan tidak punya row saldo. Sama seperti kredit income
+        // pertama, row dibuat dulu agar ada yang bisa dikunci; insert ini melewati Eloquent,
+        // jadi `id` dan timestamps diisi di sini.
+        $timestamp = now();
+
+        SaldoUser::query()->insertOrIgnore([
+            'id' => (string) Str::orderedUuid(),
+            'user_id' => $user_id,
+            'saldo_income' => 0,
+            'saldo_refund' => 0,
+            'created_at' => $timestamp,
+            'updated_at' => $timestamp,
+        ]);
+        // --- step 1 - buat row saldo kosong bila belum ada - end ---
+
+        // --- step 2 - kunci row saldo buyer - start ---
+        // Lock yang sama dengan penarikan dan kredit income, agar nilai saldo tidak ditimpa
+        // bacaan lama oleh transaksi lain milik user ini.
+        $saldoUser = SaldoUser::where('user_id', $user_id)
+            ->lockForUpdate()
+            ->firstOrFail();
+        // --- step 2 - kunci row saldo buyer - end ---
+
+        // --- step 3 - tambah saldo refund - start ---
+        $saldoRefund = (int) ($saldoUser->saldo_refund ?? 0);
+        $saldoIncome = (int) ($saldoUser->saldo_income ?? 0);
+        $saldoBefore = $saldoRefund + $saldoIncome;
+
+        $saldoUser->saldo_refund = $saldoRefund + $amount;
+        $saldoUser->save();
+        // --- step 3 - tambah saldo refund - end ---
+
+        // --- step 4 - buat riwayat pengembalian pembayaran - start ---
+        $saldoHistory = SaldoHistory::create([
+            'user_id' => $user_id,
+            'transaction_user_id' => null,
+            'transaction_invoice_id' => $transaction_invoice_id,
+            'payment_user_id' => null,
+            'type' => self::TYPE_PAYMENT_REFUND,
+            'price' => $amount,
+            'saldo_before' => $saldoBefore,
+            'saldo_after' => $saldoBefore + $amount,
+        ]);
+        // --- step 4 - buat riwayat pengembalian pembayaran - end ---
 
         return $saldoHistory->id;
     }

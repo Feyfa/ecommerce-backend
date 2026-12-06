@@ -17,22 +17,43 @@ use Throwable;
  * Mengedaluwarsakan invoice yang tidak dibayar dan mengembalikan stoknya (`transaction:expire`).
  *
  * Checkout memotong stok sebelum pembayaran. Tanpa service ini invoice yang tidak dibayar tetap
- * `pending` selamanya dan stoknya tidak pernah bisa dijual lagi. Status VA tidak dicek ke Xendit:
- * probe TOK-89 membuktikan VA yang dibayar dan yang kedaluwarsa sama-sama `INACTIVE`, dan lookup
- * lewat external_id tidak didukung. Pengamannya adalah masa tenggang setelah `expired_at`, lock
- * pada row invoice, dan update bersyarat di simulasi pembayaran.
+ * `pending` selamanya dan stoknya tidak pernah bisa dijual lagi.
  *
- * @phpstan-type ExpirySummary array{selected: int, expired: int, skipped: int}
+ * Sejak TOK-90 setiap invoice ditanyakan ke Transactions API Xendit sebelum dikedaluwarsakan.
+ * Ini pertahanan terakhir untuk pembayaran yang webhook-nya hilang, misalnya buyer membayar
+ * beberapa menit sebelum batas sementara webhook pertama gagal dan retry Xendit baru datang di
+ * menit ke-15, setelah masa tenggang habis. Tanpa cek ini invoice yang sudah dibayar menjadi
+ * `expired` dan stoknya dijual lagi. Invoice hanya dikedaluwarsakan bila Xendit memastikan belum
+ * ada pembayaran; jawaban yang tidak pasti membuat invoice dicoba lagi pada run berikutnya.
+ *
+ * @phpstan-type ExpirySummary array{
+ *     selected: int,
+ *     expired: int,
+ *     skipped: int,
+ *     paid: int,
+ *     unconfirmed: int
+ * }
  */
 class TransactionExpiryService
 {
+    private const PAYMENT_METHOD_VA = 'va';
+
+    // --- Keputusan dari pengecekan ke Xendit ---
+    private const DECISION_UNPAID = 'unpaid';
+
+    private const DECISION_PAID = 'paid';
+
+    private const DECISION_UNCONFIRMED = 'unconfirmed';
+
     /**
-     * Menyiapkan service dengan pencatat outbox katalog.
+     * Menyiapkan service dengan pencatat outbox katalog dan gerbang konfirmasi pembayaran.
      *
      * @param  OutboxRecorderService  $outboxRecorder  Mencatat sinkronisasi stok ke katalog buyer.
+     * @param  VirtualAccountPaymentService  $payments  Menanyakan pembayaran VA ke Xendit.
      */
     public function __construct(
         private OutboxRecorderService $outboxRecorder,
+        private VirtualAccountPaymentService $payments,
     ) {}
 
     /* ========== KETERSEDIAAN KOLOM START ========== */
@@ -57,33 +78,32 @@ class TransactionExpiryService
     /**
      * Mengedaluwarsakan invoice pending yang sudah lewat batas bayar ditambah masa tenggang.
      *
-     * Setiap invoice diproses dalam transaksinya sendiri, jadi satu invoice yang gagal tidak
-     * membatalkan invoice lain dalam batch yang sama.
+     * Setiap invoice ditanyakan ke Xendit lebih dulu, lalu diproses dalam transaksinya sendiri,
+     * jadi satu invoice yang gagal tidak membatalkan invoice lain dalam batch yang sama.
      *
      * @param  int  $limit  Jumlah maksimum invoice yang diproses dalam satu run.
      *
-     * @return ExpirySummary Jumlah invoice yang dipilih, dikedaluwarsakan, dan dilewati.
+     * @return ExpirySummary Jumlah yang dipilih, dikedaluwarsakan, dilewati karena berubah,
+     *                       ternyata dibayar, dan belum terkonfirmasi.
      */
     public function expireDue(int $limit): array
     {
         // --- step 1 - pilih invoice yang jatuh tempo - start ---
         $cutoff = $this->expiryCutoff();
-        $invoiceIds = $this->dueInvoiceIds($cutoff, $limit);
+        $invoices = $this->dueInvoices($cutoff, $limit);
         // --- step 1 - pilih invoice yang jatuh tempo - end ---
 
         // --- step 2 - proses setiap invoice - start ---
         $summary = [
-            'selected' => $invoiceIds->count(),
+            'selected' => $invoices->count(),
             'expired' => 0,
             'skipped' => 0,
+            'paid' => 0,
+            'unconfirmed' => 0,
         ];
 
-        foreach ($invoiceIds as $invoiceId) {
-            if ($this->expireOne($invoiceId, $cutoff)) {
-                $summary['expired']++;
-            } else {
-                $summary['skipped']++;
-            }
+        foreach ($invoices as $invoice) {
+            $summary[$this->processOne($invoice, $cutoff)]++;
         }
         // --- step 2 - proses setiap invoice - end ---
 
@@ -91,27 +111,95 @@ class TransactionExpiryService
     }
 
     /**
-     * Mengambil ID invoice pending yang batas bayarnya sudah lewat sebelum titik potong.
+     * Menanyakan pembayaran satu invoice lalu mengedaluwarsakannya bila memang belum dibayar.
+     *
+     * @param  TransactionInvoice  $invoice  Invoice yang dipilih run ini, belum dikunci.
+     * @param  string  $cutoff  Batas `expired_at` yang sama dengan saat pemilihan.
+     *
+     * @return 'expired'|'skipped'|'paid'|'unconfirmed' Kunci ringkasan untuk invoice ini.
+     */
+    private function processOne(TransactionInvoice $invoice, string $cutoff): string
+    {
+        // Hanya invoice yang dipastikan belum dibayar yang boleh mengembalikan stoknya.
+        $decision = $this->paymentDecision($invoice);
+
+        if ($decision !== self::DECISION_UNPAID) {
+            return $decision;
+        }
+
+        return $this->expireOne($invoice->id, $cutoff) ? 'expired' : 'skipped';
+    }
+
+    /**
+     * Menanyakan Xendit apakah VA invoice sudah dibayar sebelum invoice dikedaluwarsakan.
+     *
+     * Pembayaran yang ditemukan langsung diterapkan lewat gerbang yang sama dengan webhook,
+     * sehingga invoice menjadi `done` dan stoknya tidak dikembalikan. Hanya jawaban `unpaid` yang
+     * mengizinkan kedaluwarsa. Timeout, 5xx, 4xx, nominal berbeda, atau error lain membuat
+     * invoice menunggu run berikutnya: mengedaluwarsakan invoice yang ternyata dibayar berarti
+     * menjual barang yang sama dua kali, sedangkan menunggu satu menit lagi tidak merugikan siapa
+     * pun. Invoice non-VA tidak punya pembayaran untuk ditanyakan dan langsung boleh diproses.
+     *
+     * @param  TransactionInvoice  $invoice  Invoice yang dipilih, dengan metode dan referensinya.
+     *
+     * @return 'unpaid'|'paid'|'unconfirmed' Keputusan untuk invoice ini.
+     */
+    private function paymentDecision(TransactionInvoice $invoice): string
+    {
+        // --- step 1 - lewati invoice tanpa VA untuk ditanyakan - start ---
+        $reference = (string) $invoice->payment_reference;
+
+        if ($invoice->payment_method !== self::PAYMENT_METHOD_VA || $reference === '') {
+            return self::DECISION_UNPAID;
+        }
+        // --- step 1 - lewati invoice tanpa VA untuk ditanyakan - end ---
+
+        // --- step 2 - tanya Xendit - start ---
+        try {
+            $outcome = $this->payments->confirmWithProvider(
+                $reference,
+                VirtualAccountPaymentService::SOURCE_EXPIRY_CHECK,
+            );
+        } catch (Throwable $exception) {
+            Log::error('Payment check before expiry failed; the invoice waits for the next run.', [
+                'transaction_invoice_id' => $invoice->id,
+                'exception' => $exception::class,
+            ]);
+
+            return self::DECISION_UNCONFIRMED;
+        }
+        // --- step 2 - tanya Xendit - end ---
+
+        return match ($outcome) {
+            VirtualAccountPaymentService::OUTCOME_UNPAID => self::DECISION_UNPAID,
+            VirtualAccountPaymentService::OUTCOME_PAID,
+            VirtualAccountPaymentService::OUTCOME_ALREADY_PAID => self::DECISION_PAID,
+            default => self::DECISION_UNCONFIRMED,
+        };
+    }
+
+    /**
+     * Mengambil invoice pending yang batas bayarnya sudah lewat sebelum titik potong.
      *
      * Row belum dikunci di sini; status dan batas bayar dicek ulang setelah lock di expireOne().
+     * Hanya kolom yang dibutuhkan untuk bertanya ke Xendit yang dibaca.
      *
      * @param  string  $cutoff  Batas `expired_at` dalam jam Asia/Jakarta tanpa zona waktu.
      * @param  int  $limit  Jumlah maksimum invoice yang diambil.
      *
-     * @return Collection<int, string> ID invoice, yang paling lama kedaluwarsa lebih dulu.
+     * @return Collection<int, TransactionInvoice> Invoice, yang paling lama kedaluwarsa lebih dulu.
      */
-    private function dueInvoiceIds(string $cutoff, int $limit): Collection
+    private function dueInvoices(string $cutoff, int $limit): Collection
     {
-        /** @var Collection<int, string> $invoiceIds */
-        $invoiceIds = TransactionInvoice::query()
+        // Yang paling lama lewat batas diproses lebih dulu agar stoknya kembali paling awal.
+        return TransactionInvoice::query()
+            ->select(['id', 'payment_method', 'payment_reference'])
             ->where('status', TransactionInvoice::STATUS_PENDING)
             ->where('expired_at', '<=', $cutoff)
             ->orderBy('expired_at')
             ->orderBy('id')
             ->limit($limit)
-            ->pluck('id');
-
-        return $invoiceIds;
+            ->get();
     }
 
     /**

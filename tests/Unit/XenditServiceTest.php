@@ -431,6 +431,154 @@ class XenditServiceTest extends TestCase
     }
 
     /**
+     * Maps a Transactions API answer for one VA to paid, unpaid, or unknown.
+     *
+     * @param  Response|Throwable  $answer  What the fake provider returns or throws.
+     * @param  array<string, mixed>  $expected  Lookup result the caller must receive.
+     * @param  int  $warnings  Number of warning entries the lookup must write.
+     *
+     * @return void Checks the result and the number of warnings.
+     */
+    #[DataProvider('virtualAccountPaymentAnswers')]
+    public function test_virtual_account_payment_lookup_classifies_the_answer(
+        Response|Throwable $answer,
+        array $expected,
+        int $warnings,
+    ): void {
+        $contexts = [];
+        $logger = $this->warningRecorder($contexts, $warnings);
+        $service = $this->serviceWithHandler(new MockHandler([$answer]), $logger);
+
+        $result = $service->findVirtualAccountPayment(self::EXTERNAL_ID);
+
+        $this->assertSame($expected, $result);
+    }
+
+    /**
+     * Covers a paid VA, an unpaid VA, and answers that must never let an invoice expire.
+     *
+     * Rows mimic the probe of 5 Dec 2026: a paid VA returns one `PAYMENT` row with status
+     * `SUCCESSFUL` and the VA external ID as `reference_id`.
+     *
+     * @return array<string, array{Response|Throwable, array<string, mixed>, int}> Named cases.
+     */
+    public static function virtualAccountPaymentAnswers(): array
+    {
+        // --- step 1 - Prepare the answers that settle the lookup - start ---
+        $paidRow = self::transactionRow('SUCCESSFUL', self::EXTERNAL_ID);
+        $paid = self::transactionsResponse([$paidRow]);
+        $paidAsDocumented = self::transactionsResponse([
+            self::transactionRow('SUCCESS', self::EXTERNAL_ID),
+        ]);
+        $noRows = self::transactionsResponse([]);
+        $reversed = self::transactionsResponse([
+            self::transactionRow('REVERSED', self::EXTERNAL_ID),
+        ]);
+        $otherReference = self::transactionsResponse([
+            self::transactionRow('SUCCESSFUL', self::EXTERNAL_ID.'-other'),
+        ]);
+
+        $paidResult = ['status' => 'paid', 'amount' => 25000, 'payment_id' => 'f68-payment-1'];
+        $unpaid = ['status' => 'unpaid'];
+        // --- step 1 - Prepare the answers that settle the lookup - end ---
+
+        // --- step 2 - Prepare the answers that prove nothing - start ---
+        // Any of these would wrongly expire a paid invoice if it were read as unpaid.
+        $pending = self::transactionsResponse([self::transactionRow('PENDING', self::EXTERNAL_ID)]);
+        $unauthorized = new Response(
+            HttpStatus::HTTP_UNAUTHORIZED,
+            [],
+            '{"error_code":"INVALID_API_KEY"}',
+        );
+        $rateLimited = new Response(
+            HttpStatus::HTTP_TOO_MANY_REQUESTS,
+            [],
+            '{"error_code":"RATE_LIMIT_EXCEEDED"}',
+        );
+        $listInsteadOfObject = new Response(HttpStatus::HTTP_OK, [], '[]');
+        $timeout = self::unansweredFailures()['timeout'][0];
+        $unknown = ['status' => 'unknown'];
+        // --- step 2 - Prepare the answers that prove nothing - end ---
+
+        return [
+            'paid as probed' => [$paid, $paidResult, 0],
+            'paid as documented' => [$paidAsDocumented, $paidResult, 0],
+            'no payment rows' => [$noRows, $unpaid, 0],
+            'reversed payment' => [$reversed, $unpaid, 0],
+            'payment of another reference' => [$otherReference, $unpaid, 0],
+            'pending payment' => [$pending, $unknown, 0],
+            'unauthorized' => [$unauthorized, $unknown, 1],
+            'rate limited' => [$rateLimited, $unknown, 1],
+            'body without data' => [$listInsteadOfObject, $unknown, 1],
+            'timeout' => [$timeout, $unknown, 1],
+        ];
+    }
+
+    /**
+     * Sends the exact filters the probe proved: reference, PAYMENT type, and VA channel.
+     *
+     * @return void Fails when the lookup query changes.
+     */
+    public function test_virtual_account_payment_lookup_sends_the_probed_filters(): void
+    {
+        // --- step 1 - Look one VA up - start ---
+        $handler = new MockHandler([self::transactionsResponse([])]);
+        $service = $this->serviceWithHandler($handler, new NullLogger());
+
+        $service->findVirtualAccountPayment(self::EXTERNAL_ID);
+        // --- step 1 - Look one VA up - end ---
+
+        // --- step 2 - Check the path and query filters - start ---
+        $request = $handler->getLastRequest();
+        parse_str((string) $request?->getUri()->getQuery(), $query);
+
+        $this->assertSame('/transactions', $request?->getUri()->getPath());
+        $this->assertSame([
+            'reference_id' => self::EXTERNAL_ID,
+            'types' => 'PAYMENT',
+            'channel_categories' => 'VIRTUAL_ACCOUNT',
+        ], $query);
+        // --- step 2 - Check the path and query filters - end ---
+    }
+
+    /**
+     * Builds one Transactions API row with the fields the lookup reads.
+     *
+     * @param  string  $status  Transaction status.
+     * @param  string  $referenceId  Reference ID of the row.
+     *
+     * @return array<string, mixed> Row like the probe result, without account data.
+     */
+    private static function transactionRow(string $status, string $referenceId): array
+    {
+        return [
+            'id' => 'txn-1',
+            'product_id' => 'f68-payment-1',
+            'type' => 'PAYMENT',
+            'status' => $status,
+            'channel_category' => 'VIRTUAL_ACCOUNT',
+            'channel_code' => 'BCA',
+            'reference_id' => $referenceId,
+            'amount' => 25000,
+            'cashflow' => 'MONEY_IN',
+        ];
+    }
+
+    /**
+     * Wraps rows in the Transactions API list envelope.
+     *
+     * @param  list<array<string, mixed>>  $rows  Transaction rows.
+     *
+     * @return Response HTTP 200 with `has_more`, `data`, and `links`.
+     */
+    private static function transactionsResponse(array $rows): Response
+    {
+        $body = json_encode(['has_more' => false, 'data' => $rows, 'links' => []]);
+
+        return new Response(HttpStatus::HTTP_OK, [], (string) $body);
+    }
+
+    /**
      * Turns failures without a usable answer into a safe message and a log without body or URL.
      *
      * @param  Response|Throwable  $failure  What the fake provider returns or throws.

@@ -39,6 +39,14 @@ use Symfony\Component\HttpFoundation\Response as HttpStatus;
  * }
  * @phpstan-type DisbursementNotFound array{status: 'not_found'}
  * @phpstan-type DisbursementLookup DisbursementFound|DisbursementNotFound|DisbursementUnknown
+ * @phpstan-type VirtualAccountPaid array{
+ *     status: 'paid',
+ *     amount: int,
+ *     payment_id: string|null
+ * }
+ * @phpstan-type VirtualAccountUnpaid array{status: 'unpaid'}
+ * @phpstan-type VirtualAccountUnknown array{status: 'unknown'}
+ * @phpstan-type VirtualAccountLookup VirtualAccountPaid|VirtualAccountUnpaid|VirtualAccountUnknown
  */
 class XenditService
 {
@@ -92,6 +100,17 @@ class XenditService
     // Diverifikasi di Xendit Sandbox (TOK-88): external ID yang tidak dikenal menghasilkan HTTP 404
     // dengan kode ini. 404 tanpa kode ini tidak dianggap bukti bahwa disbursement tidak ada.
     private const DISBURSEMENT_NOT_FOUND_ERROR_CODE = 'DIRECT_DISBURSEMENT_NOT_FOUND_ERROR';
+
+    // --- Pencarian pembayaran VA lewat Transactions API ---
+    private const TRANSACTIONS_URL = 'https://api.xendit.co/transactions';
+
+    // Probe Test Mode TOK-90 (5 Des 2026): VA yang dibayar muncul dengan status `SUCCESSFUL`,
+    // padahal docs List Transactions menyebut `SUCCESS`. Keduanya diterima agar perubahan ejaan
+    // di salah satu sisi tidak membuat pembayaran terbaca belum dibayar.
+    private const PAYMENT_SUCCESS_STATUSES = ['SUCCESSFUL', 'SUCCESS'];
+
+    // Pembayaran yang masih diproses belum membuktikan apa pun, jadi hasilnya unknown.
+    private const PAYMENT_PENDING_STATUS = 'PENDING';
 
     private string $api_key;
 
@@ -425,6 +444,129 @@ class XenditService
 
             return ['status' => 'unknown'];
         }
+    }
+
+    /**
+     * Mencari pembayaran virtual account checkout di Transactions API Xendit.
+     *
+     * Dipakai cron `transaction:check-payment` dan cek sebelum `transaction:expire` untuk
+     * menangkap pembayaran yang webhook-nya hilang. Lookup VA sendiri tidak bisa dipakai: probe
+     * TOK-89 membuktikan VA yang dibayar dan yang kedaluwarsa sama-sama `INACTIVE`. Probe TOK-90
+     * membuktikan `GET /transactions?reference_id=<external_id>` mengembalikan satu baris
+     * `PAYMENT` untuk VA yang dibayar dan nol baris untuk VA yang belum dibayar. Filter
+     * `account_identifier` diabaikan Xendit, jadi tidak dipakai. `types=PAYMENT` membuang baris
+     * potongan biaya (`PROCESSING_FEE_*`) yang ikut tercatat.
+     *
+     * Hasil `unpaid` boleh membuat caller mengedaluwarsakan invoice dan mengembalikan stok, jadi
+     * hasil itu hanya diberikan untuk daftar kosong atau pembayaran yang gagal/dibatalkan.
+     * Timeout, 5xx, 4xx (misalnya 401 atau 429), bentuk respons asing, dan pembayaran yang masih
+     * `PENDING` menjadi `unknown`, sehingga caller mencoba lagi nanti dan tidak memutuskan apa pun.
+     *
+     * @param  string  $externalId  External ID VA yang disimpan sebagai `payment_reference`.
+     *
+     * @return VirtualAccountLookup paid beserta nominal dan ID pembayaran, unpaid, atau
+     *                              unknown.
+     */
+    public function findVirtualAccountPayment(string $externalId): array
+    {
+        try {
+            // --- step 1 - kirim request pencarian - start ---
+            $parameter = $this->queryRequestOptions([
+                'reference_id' => $externalId,
+                'types' => 'PAYMENT',
+                'channel_categories' => 'VIRTUAL_ACCOUNT',
+            ]);
+            $response = $this->client->get(self::TRANSACTIONS_URL, $parameter);
+            $payload = json_decode($response->getBody(), true);
+            // --- step 1 - kirim request pencarian - end ---
+
+            // --- step 2 - tolak bentuk respons yang tidak dikenal - start ---
+            $rows = is_array($payload) ? ($payload['data'] ?? null) : null;
+
+            if (! is_array($rows) || ! array_is_list($rows)) {
+                $this->logger->warning('Xendit transaction lookup returned an unexpected body.', [
+                    'operation' => 'find_virtual_account_payment',
+                    'http_status' => $response->getStatusCode(),
+                ]);
+
+                return ['status' => 'unknown'];
+            }
+            // --- step 2 - tolak bentuk respons yang tidak dikenal - end ---
+
+            return $this->classifyVirtualAccountPayments($rows, $externalId);
+        } catch (TransferException $e) {
+            // ClientException (4xx) ikut di sini: 401 atau 429 tidak membuktikan VA belum dibayar.
+            $this->logUnusableAnswer('find_virtual_account_payment', $e);
+
+            return ['status' => 'unknown'];
+        }
+    }
+
+    /**
+     * Menentukan paid, unpaid, atau unknown dari baris Transactions API untuk satu VA.
+     *
+     * Hanya baris yang `reference_id`-nya sama persis dengan external ID yang dihitung, sebagai
+     * penjaga tambahan bila filter Xendit berubah menjadi pencocokan sebagian.
+     *
+     * @param  list<mixed>  $rows  Isi `data` respons Transactions API.
+     * @param  string  $externalId  External ID VA yang dicari.
+     *
+     * @return VirtualAccountLookup Hasil untuk caller.
+     */
+    private function classifyVirtualAccountPayments(array $rows, string $externalId): array
+    {
+        // --- step 1 - ambil pembayaran milik VA ini - start ---
+        /** @var list<array<mixed>> $payments */
+        $payments = [];
+
+        foreach ($rows as $row) {
+            if (is_array($row) && ($row['reference_id'] ?? null) === $externalId) {
+                $payments[] = $row;
+            }
+        }
+        // --- step 1 - ambil pembayaran milik VA ini - end ---
+
+        // --- step 2 - pembayaran berhasil berarti paid - start ---
+        foreach ($payments as $payment) {
+            if (in_array($payment['status'] ?? null, self::PAYMENT_SUCCESS_STATUSES, true)) {
+                return $this->paidVirtualAccount($payment);
+            }
+        }
+        // --- step 2 - pembayaran berhasil berarti paid - end ---
+
+        // --- step 3 - pembayaran yang masih diproses belum pasti - start ---
+        $statuses = array_column($payments, 'status');
+
+        if (in_array(self::PAYMENT_PENDING_STATUS, $statuses, true)) {
+            return ['status' => 'unknown'];
+        }
+        // --- step 3 - pembayaran yang masih diproses belum pasti - end ---
+
+        // Tidak ada baris, atau hanya pembayaran FAILED/VOIDED/REVERSED: uang tidak tertahan.
+        return ['status' => 'unpaid'];
+    }
+
+    /**
+     * Membentuk hasil paid dari satu baris transaksi yang berhasil.
+     *
+     * @param  array<mixed>  $payment  Baris transaksi berstatus berhasil.
+     *
+     * @return VirtualAccountPaid Nominal rupiah bulat dan ID pembayaran Xendit bila ada.
+     */
+    private function paidVirtualAccount(array $payment): array
+    {
+        // Rupiah VA selalu bulat; Xendit mengirimnya sebagai angka JSON yang bisa bertipe float.
+        // Nominal yang tidak terbaca menjadi 0, sehingga gerbang invoice menolaknya sebagai
+        // nominal berbeda dan tidak pernah menandai invoice dibayar.
+        $rawAmount = $payment['amount'] ?? null;
+        $amount = is_numeric($rawAmount) ? (int) round((float) $rawAmount) : 0;
+        $paymentId = $payment['product_id'] ?? null;
+
+        return [
+            'status' => 'paid',
+            'amount' => $amount,
+            'payment_id' => is_string($paymentId) ? $paymentId : null,
+        ];
     }
 
     /**

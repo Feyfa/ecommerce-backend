@@ -51,11 +51,15 @@ class ExpireTransactionsCommand extends Command
         // --- step 3 - proses invoice dan laporkan ringkasan - start ---
         $summary = $expiry->expireDue($limit);
 
+        // `paid` = ternyata sudah dibayar di Xendit; `unconfirmed` = jawaban Xendit belum pasti.
         $this->info(sprintf(
-            'Transaction expiry completed: selected=%d expired=%d skipped=%d.',
+            'Transaction expiry completed: selected=%d expired=%d skipped=%d paid=%d '
+            .'unconfirmed=%d.',
             $summary['selected'],
             $summary['expired'],
             $summary['skipped'],
+            $summary['paid'],
+            $summary['unconfirmed'],
         ));
         // --- step 3 - proses invoice dan laporkan ringkasan - end ---
 

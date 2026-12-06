@@ -76,6 +76,14 @@ Description rules:
 - A `withdrawal_refund` row returns the balance of a failed withdrawal. Its
   title is `Pengembalian Saldo` and its description is
   `Pengembalian Penarikan Saldo Sebesar {amount} Dari Bank {slug} {account} ({name})`.
+- A `payment_refund` row (TOK-90) returns a VA payment that Xendit confirmed
+  only after its invoice had expired. Its title is `Pengembalian Pembayaran`
+  and its description is
+  `Pembayaran Terlambat Untuk Invoice Kedaluwarsa - INV {invoice_id}`, taken
+  from `saldo_histories.transaction_invoice_id`. The amount goes to
+  `saldo_refund`, so the buyer can withdraw it. Unique
+  `(transaction_invoice_id, type)` stops a second refund for the same invoice.
+  See [Xendit](../integrations/xendit.md#fva-paid).
 - An unrecognized or null type uses the title `Mutasi Saldo` and the description
   `Jenis mutasi saldo tidak dikenali.` The response keeps the stored type and price.
 - The `price` field preserves the database driver's representation as a JSON
@@ -176,7 +184,9 @@ without a deduction.
 
 The success response contains the withdrawal history row, including
 `withdrawal_status`. Xendit normally answers `PENDING`, so a new withdrawal
-usually shows `processing` until `withdrawal:check` sees `COMPLETED`.
+shows `processing` until the Disbursement webhook (TOK-90) reports `COMPLETED`
+or `FAILED`, or `withdrawal:check` reads it when the webhook was missed. See
+[Xendit](../integrations/xendit.md#disbursement-1).
 
 Concurrency:
 
@@ -187,8 +197,8 @@ Concurrency:
 - The Xendit request runs after the hold commits. Before TOK-88 the lock was
   held during the request, which had no timeout.
 - Applying an answer locks the `saldo_withdrawals` row and changes it only
-  while it is still `processing`. The endpoint and `withdrawal:check` can
-  therefore never return the same balance twice. A refund then locks the
+  while it is still `processing`. The endpoint, the Disbursement webhook, and
+  `withdrawal:check` can therefore never return the same balance twice. A refund then locks the
   `saldo_users` row. The hold only inserts a new withdrawal row, so this order
   cannot deadlock with a hold or an income credit.
 - A seller income credit from transaction approval
@@ -226,18 +236,22 @@ Success response:
 ## Withdrawal Status Checks
 
 `php artisan withdrawal:check` reads the Xendit status of `processing`
-withdrawals. The `backend-scheduler` container runs it every minute with
-`withoutOverlapping(10)`, so a slow run never overlaps the next one. Settings
-live in `config/withdrawal.php`.
+withdrawals. Since TOK-90 it is the safety net for the Disbursement webhook,
+which normally settles a withdrawal within minutes. The `backend-scheduler`
+container runs it every minute with `withoutOverlapping(10)`, so a slow run
+never overlaps the next one. Settings live in `config/withdrawal.php`.
 
 Each run:
 
 1. Claims at most `check_batch_size` (20) due withdrawals in a short
    transaction. PostgreSQL uses `FOR UPDATE SKIP LOCKED`, so a manual run next
    to the scheduler claims different rows.
-2. Schedules the next check before calling Xendit. The delays after each check
-   are 1, 2, 5, 15, and then 60 minutes (`check_backoff_minutes`). A crashed run
-   therefore waits for the next delay instead of retrying every minute.
+2. Schedules the next check before calling Xendit. The first check is 30
+   minutes after the withdrawal, then every 60 minutes (`check_backoff_minutes`
+   `[30, 60]` since TOK-90; it was 1, 2, 5, 15, 60 before). The delay leaves
+   the webhook time to settle the withdrawal first. A crashed run waits for the
+   next delay instead of retrying every minute. A withdrawal that never reached
+   Xendit is therefore returned after about 30 minutes instead of 10.
 3. Calls `GET /disbursements?external_id=` without holding a database lock and
    applies the answer:
 

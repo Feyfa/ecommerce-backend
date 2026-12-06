@@ -14,10 +14,13 @@ return [
     'check_batch_size' => 20,
 
     // --- Jeda pengecekan per penarikan ---
-    // Jeda dalam menit setelah percobaan ke-1, ke-2, dan seterusnya. Nilai terakhir dipakai untuk
-    // semua percobaan berikutnya, sehingga penarikan yang lama tertahan dicek paling jarang
-    // sekali per jam.
-    'check_backoff_minutes' => [1, 2, 5, 15, 60],
+    // Jeda dalam menit: nilai pertama dihitung dari pembuatan penarikan, nilai berikutnya dari
+    // pengecekan sebelumnya. Nilai terakhir dipakai untuk semua percobaan berikutnya.
+    // Sejak TOK-90 webhook Disbursement adalah jalur utama, dan Xendit Test Mode menyelesaikan
+    // pencairan dalam beberapa menit (probe TOK-88). Cek pertama ditunda 30 menit agar normalnya
+    // webhook sudah menyelesaikan penarikan; cron hanya menyapu yang webhook-nya hilang. Akibatnya
+    // pencairan yang tidak pernah sampai ke Xendit baru dikembalikan setelah sekitar 30 menit.
+    'check_backoff_minutes' => [30, 60],
 
     // --- Penarikan yang tidak ditemukan di Xendit ---
     // Request yang tidak pernah sampai ke Xendit tidak meninggalkan data di sana. Setelah lewat
