@@ -42,6 +42,14 @@ class Kernel extends ConsoleKernel
             ->command('transaction:expire')
             ->everyMinute()
             ->withoutOverlapping(10);
+
+        // Jaring pengaman webhook FVA paid (TOK-90). Setiap invoice punya jadwal cek sendiri,
+        // jadi run per menit hanya menanyakan invoice yang jatuh tempo. Mutex 10 menit sama
+        // dengan `withdrawal:check`, karena satu run bisa lebih dari satu menit saat Xendit lambat.
+        $schedule
+            ->command('transaction:check-payment')
+            ->everyMinute()
+            ->withoutOverlapping(10);
     }
 
     /**

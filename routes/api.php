@@ -14,6 +14,9 @@ use App\Http\Controllers\SecurityController;
 use App\Http\Controllers\SellerDashboardController;
 use App\Http\Controllers\TransactionController;
 use App\Http\Controllers\UserController;
+use App\Http\Controllers\Webhook\XenditDisbursementController;
+use App\Http\Controllers\Webhook\XenditVirtualAccountController;
+use Illuminate\Routing\Middleware\ThrottleRequests;
 use Illuminate\Support\Facades\Route;
 
 /*
@@ -118,3 +121,16 @@ Route::middleware('auth.api')->group(function () {
     Route::get('/saldo-history', [SaldoController::class, 'getSaldoHistory']);
     Route::post('/saldo-withdraw', [SaldoController::class, 'withdrawSaldo']);
 });
+
+// Webhook Xendit berada di luar autentikasi user; middleware `xendit.webhook` memverifikasi
+// `x-callback-token`. Throttle group `api` (60 per menit per IP) dilepas karena semua webhook
+// datang dari IP Xendit yang sama: setelah server mati, retry yang menumpuk akan dibalas 429 dan
+// tertunda sampai jadwal retry berikutnya, padahal setiap webhook sudah dijaga token dan
+// diproses tepat sekali.
+Route::middleware('xendit.webhook')
+    ->withoutMiddleware(ThrottleRequests::class.':api')
+    ->prefix('webhook')
+    ->group(function () {
+        Route::post('/virtual-accounts/paid', [XenditVirtualAccountController::class, 'paid']);
+        Route::post('/disbursement/sent', [XenditDisbursementController::class, 'sent']);
+    });

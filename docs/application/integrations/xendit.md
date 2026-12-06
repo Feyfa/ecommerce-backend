@@ -2,7 +2,7 @@
 
 This document records the current Xendit integration notes for the ecommerce backend.
 
-The goal is to document the payment and disbursement touchpoints in one general Xendit document, including the known webhook gap that still needs a separate implementation pass.
+The goal is to document the payment and disbursement touchpoints in one general Xendit document, including the webhooks added in TOK-90.
 
 ## Current Scope
 
@@ -10,16 +10,33 @@ The backend currently uses Xendit-related code for:
 
 - creating virtual account payments during checkout;
 - creating disbursement requests from saldo withdrawal flow;
+- receiving the "FVA paid" and "Disbursement" webhooks (TOK-90);
+- asking Xendit about payments and disbursements whose webhook was missed;
 - storing transaction invoice data locally;
 - storing seller saldo changes locally.
+
+Each status that Xendit decides has two paths: a webhook as the main path and a
+scheduled command as the safety net. Both paths go through the same gate, so
+the business effect happens once whichever path arrives first:
+
+| Flow | Main path | Safety net | Shared gate |
+| --- | --- | --- | --- |
+| VA payment | `POST /api/webhook/virtual-accounts/paid` | `transaction:check-payment`, and the check before `transaction:expire` | `VirtualAccountPaymentService::applyPaid()` |
+| Withdrawal | `POST /api/webhook/disbursement/sent` | `withdrawal:check` | `WithdrawalService::applyDisbursementState()` |
 
 Relevant source areas:
 
 - `app/Services/XenditService.php`
+- `app/Services/VirtualAccountPaymentService.php`
+- `app/Services/XenditWebhookRecorder.php`
+- `app/Services/TransactionPaymentCheckService.php`
+- `app/Http/Middleware/VerifyXenditWebhookToken.php`
+- `app/Http/Controllers/Webhook/XenditVirtualAccountController.php`
+- `app/Http/Controllers/Webhook/XenditDisbursementController.php`
 - `app/Http/Controllers/CheckoutController.php`
 - `app/Http/Controllers/SaldoController.php`
 - `app/Models/TransactionInvoice.php`
-- `app/Models/TransactionUser.php`
+- `app/Models/XenditWebhookEvent.php`
 - `app/Models/SaldoUser.php`
 - `app/Models/SaldoHistory.php`
 - `routes/api.php`
@@ -162,35 +179,28 @@ rounding or amount-validation rule. Checkout already converts its VA and saved
 invoice amounts to integers. Historical fractional invoice data is not audited
 by this change.
 
-Provider business failure retains HTTP 400 and the invoice status. Success marks
-the invoice `done` and returns `Success Charge Virtual Account`, but only while
-the invoice is still `pending`. The update is conditional because
-`transaction:expire` may expire the invoice and return its stock while Xendit
-processes the simulation; an unconditional update would turn that `expired`
-invoice into `done` and sell the same stock twice. In that case the endpoint
-returns HTTP 400 `Nomor Virtual Account Ini Sudah Expired` and writes a
-`critical` log with the invoice ID, status, and payment reference. An invoice
-already marked `done` by another request still returns success. The expiry
-grace period in `config/transaction.php` is longer than the Xendit timeouts, so
-this race is not expected in practice. An invoice the scheduler has already
-expired is no longer `pending`, so the lookup returns
-`Nomor Virtual Account Tidak Ditemukan` before Xendit is called. Automated
-verification uses provider mocks; no live simulation or payment is performed.
+Provider business failure retains HTTP 400 and the invoice status. Since
+TOK-90 a successful simulation returns `Pembayaran Sedang Diproses` and leaves
+the invoice `pending`. Xendit's own answer only acknowledges the request ("is
+currently being processed"), so it is not proof that the payment was recorded.
+The invoice becomes `done` through the FVA paid webhook, or through the safety
+net when the webhook is missed, exactly like a real bank payment. The flow used
+every day in QA is therefore the production flow, and a broken webhook shows up
+at once. An invoice the scheduler has already expired is no longer `pending`,
+so the lookup returns `Nomor Virtual Account Tidak Ditemukan` before Xendit is
+called. Automated verification uses provider mocks; no live simulation or
+payment is performed.
 
 A simulation without a usable answer also returns HTTP 400 with the adapter's
-safe message and leaves the invoice `pending`. If Xendit processed the
-simulation but the answer was lost, the local invoice stays `pending` while the
-virtual account is already paid at Xendit. Nothing reconciles that state yet;
-the FVA paid webhook below is the intended fix. Since TOK-89 such an invoice is
-also expired after its deadline and its stock is returned, because the
-application cannot tell it apart from an unpaid one (see below).
+safe message and leaves the invoice `pending`. If Xendit processed it anyway,
+the webhook or the safety net confirms the payment later.
 
 ## Virtual Account Expiry
 
-Checkout sends the invoice's `expired_at` as the VA `expiration_date`.
-`transaction:expire` expires local invoices on its own and does not ask Xendit
-first. A TOK-89 probe in Test Mode (29 Nov 2026, local business, two closed
-single-use Rp10.000 VAs) showed why:
+Checkout sends the invoice's `expired_at` as the VA `expiration_date`. A TOK-89
+probe in Test Mode (29 Nov 2026, local business, two closed single-use
+Rp10.000 VAs) showed that the VA endpoints cannot tell a paid VA from an
+expired one:
 
 | Probe | Result |
 | --- | --- |
@@ -202,11 +212,43 @@ single-use Rp10.000 VAs) showed why:
 | Simulated payment after expiry | 400 `CALLBACK_VIRTUAL_ACCOUNT_INACTIVE_ERROR`, "status is in EXPIRED" |
 | Simulated payment of a paid VA | 400, same code, "status is in PAID" |
 
-A lookup therefore cannot tell a paid VA from an expired one, and storing the
-Xendit ID would not change that. Xendit itself rejects payments after
-`expiration_date`. The remaining safeguards are the grace period in
-`config/transaction.php`, the row lock in `TransactionExpiryService`, and the
-conditional update in the simulation endpoint. See
+Storing the Xendit VA ID would not change that. Xendit itself rejects payments
+after `expiration_date`.
+
+### Transactions API Lookup
+
+A TOK-90 probe (5 Dec 2026, local business, two closed single-use Rp10.000 BCA
+VAs, one paid through the simulation) found a lookup that works:
+
+| Probe | Result |
+| --- | --- |
+| `GET /transactions?reference_id=<external_id>` for the paid VA | 1 row: `type PAYMENT`, `status SUCCESSFUL`, `channel_category VIRTUAL_ACCOUNT`, `channel_code BCA`, matching `amount`, `reference_id` equal to the external ID |
+| Same lookup for the unpaid VA | 0 rows |
+| Time until the paid row appeared | under 10 seconds |
+| `account_identifier` filter | ignored; the latest 10 transactions of any kind were returned |
+| Rows without a type filter | also `PROCESSING_FEE_*` deduction rows |
+
+The docs list `SUCCESS` as the status value, but Test Mode returned
+`SUCCESSFUL`. `XenditService::findVirtualAccountPayment()` therefore sends
+`reference_id`, `types=PAYMENT`, and `channel_categories=VIRTUAL_ACCOUNT`,
+accepts both spellings, and returns:
+
+- `paid` with the amount and the Xendit `product_id`;
+- `unpaid` for no rows, or only `FAILED`, `VOIDED`, or `REVERSED` rows;
+- `unknown` for a `PENDING` row, a timeout, a 5xx, any 4xx (for example 401 or
+  429), or an unexpected body.
+
+Only `unpaid` may let a caller expire an invoice and return its stock.
+
+### Checks Before Expiry
+
+Since TOK-90, `transaction:expire` asks the Transactions API about every due
+invoice before expiring it. A paid answer completes the invoice through
+`applyPaid()` instead, so its stock is not returned. An `unknown` answer leaves
+the invoice for the next run. This closes the case where a buyer pays shortly
+before the deadline, the first webhook fails, and Xendit's first retry (15
+minutes later) arrives after the 5-minute grace period. `expire_batch_size` is
+20 because each invoice now costs one Xendit request. See
 [Transaction](../transaction.md#invoice-expiry).
 
 ## Disbursement
@@ -222,8 +264,11 @@ Local flow since TOK-88:
 4. Backend sends the disbursement without a database lock.
 5. Backend applies the answer. A rejection returns the balance, and a lost
    answer keeps the balance held.
-6. `withdrawal:check` reads the status of `processing` withdrawals until Xendit
-   reports `COMPLETED` or `FAILED`.
+6. The Disbursement webhook applies `COMPLETED` or `FAILED` (TOK-90).
+7. `withdrawal:check` reads the status of withdrawals that are still
+   `processing` 30 minutes after creation, then every 60 minutes, until Xendit
+   reports `COMPLETED` or `FAILED`. Normally the webhook has settled them
+   before the first check.
 
 Important local areas:
 
@@ -236,130 +281,123 @@ Important local areas:
 - `XenditService::findDisbursementByExternalId()`
 
 See [Balance](../settings/balance.md#post-apisaldo-withdraw) for the full
-withdrawal contract. Disbursement status now lives in `saldo_withdrawals`, so a
-future "Disbursement terkirim" webhook can update the same rows by
-`external_id`.
+withdrawal contract.
 
-## Webhook Gap
+## Webhooks
 
-The Xendit dashboard has been seen with these intended webhook paths:
-
-```text
-/api/webhook/virtual-accounts/paid
-/api/webhook/disbursement/sent
-```
-
-Current source scan status:
-
-- No Laravel route was found for `FVA terbayarkan`.
-- No Laravel route was found for `Disbursement terkirim`.
-- Existing Xendit service code can create virtual accounts and disbursements, but webhook receivers are not documented as implemented.
-
-This means the dashboard configuration should be treated as a pending integration note until routes, controllers, security validation, and idempotent handlers exist.
-
-## FVA Paid Webhook
-
-Xendit product/event:
+TOK-90 added two webhook receivers. Both live in `routes/api.php` outside the
+user authentication groups:
 
 ```text
-FIXED VIRTUAL ACCOUNTS / FVA terbayarkan
+POST /api/webhook/virtual-accounts/paid   → XenditVirtualAccountController@paid
+POST /api/webhook/disbursement/sent       → XenditDisbursementController@sent
 ```
 
-Expected purpose:
+### Delivery Rules From Xendit
 
-- Receive notification when a buyer pays a virtual account.
-- Match the Xendit payload to `transaction_invoices`.
-- Mark the invoice as paid.
-- Move related seller transaction rows into the seller-waiting state.
-- Prevent duplicate processing when Xendit retries the same event.
+Verified on 5 Dec 2026 in the archived API reference (Webhook, Virtual Account
+Callback, and Disbursement Callback sections) and the current "Handling
+webhooks" and "Webhook behavior" pages:
 
-Likely application data affected:
+- Every webhook carries `x-callback-token` (the Verification Token from Webhook
+  Settings in the dashboard) and a unique `webhook-id`.
+- Xendit expects a 2xx answer within 30 seconds.
+- A failed delivery is retried up to six times, at 15 minutes, then 1, 3, 6,
+  12, and 24 hours after the first attempt. After that, events can only be
+  resent manually from the dashboard Webhook tab (single events, or up to 500
+  per batch).
+- Events can arrive more than once and in any order.
+- A callback for expired VAs is not enabled by default.
 
-- `transaction_invoices.status`
-- `transaction_users.status`
-- future webhook event log table, if added
+### Security
 
-Implementation notes for future work:
+- `VerifyXenditWebhookToken` (alias `xendit.webhook`) compares
+  `x-callback-token` with `config('xendit.webhook_token')`
+  (`XENDIT_WEBHOOK_TOKEN`) using `hash_equals`. An empty config value rejects
+  every webhook with 401 (fail closed), so an environment without the token
+  never accepts forged callbacks. The safety-net commands still confirm
+  payments and withdrawals in that state.
+- Each business (local, staging, production) has its own token and URLs.
+- The routes do not use the `api` throttle (60 per minute per IP). All webhooks
+  come from Xendit's addresses, and after an outage the queued retries would
+  otherwise be answered with 429.
+- Raw payloads are not stored or logged, because they carry the sender's name
+  and account number.
 
-- Validate the Xendit webhook token or signature before mutating data.
-- Use a stable external id, invoice id, virtual account id, or callback id for idempotency.
-- Wrap status changes in a database transaction.
-- Return a success response for already-processed duplicate events.
-- Log unknown invoice references without changing unrelated data.
+### Exactly-Once Processing
 
-## Disbursement Sent Webhook
+`XenditWebhookRecorder::process()` claims the `webhook-id` in
+`xendit_webhook_events` with an insert that ignores the unique conflict, then
+runs the handler in the same database transaction:
 
-Xendit product/event:
+- A repeated `webhook-id` returns `duplicate` without running the handler.
+- If the handler fails, the claim rolls back with it, the controller answers
+  500, and Xendit's retry processes the event from the start.
+- On PostgreSQL a second delivery of an uncommitted `webhook-id` waits for the
+  first one, then sees it as a duplicate.
+- A missing `webhook-id` header is logged as a warning and replaced with a
+  generated ID; the domain gates below still stop duplicates.
 
-```text
-DISBURSEMENT / Disbursement terkirim
-```
+Business results (paid, duplicate, unknown reference, amount mismatch,
+refunded) are answered with 200, because a retry would not change them. A
+payload without the required fields is answered with 422 and stays visible as
+failed in the dashboard.
 
-Expected purpose:
+### FVA Paid
 
-- Receive notification when a disbursement has been sent or completed by Xendit.
-- Match the Xendit payload to the local withdrawal or saldo payout record.
-- Update payout status.
-- Prevent duplicate processing when Xendit retries the same event.
+The controller validates `external_id`, `amount`, and `payment_id`, then calls
+`VirtualAccountPaymentService::applyPaid()`. The gate locks the invoice found
+by `payment_reference` (the VA external ID) and checks its current status:
 
-Likely application data affected:
+| Invoice status | Result |
+| --- | --- |
+| `pending` | `done`, with `paid_at` and `provider_payment_id`; stock stays deducted |
+| `done` | `already_paid`, nothing changes |
+| `expired`, not yet refunded | stays `expired`; the amount goes to the buyer's `saldo_refund` once, with a `payment_refund` history row and a `warning` log |
+| `expired`, already refunded | `already_refunded`, nothing changes |
+| no invoice with this reference | `not_found`, `warning` log |
+| amount differs from the invoice price | `amount_mismatch`, `critical` log, nothing changes |
 
-- saldo payout or withdrawal table, if present
-- `saldo_histories`
-- `saldo_users`
-- future webhook event log table, if added
+An expired invoice is never revived, because its stock was already returned
+and may have been sold again. The late refund is only possible when Xendit
+proves the money arrived. An expired invoice without a payment is never
+credited.
 
-Implementation notes for future work:
+### Disbursement
 
-- Identify the local table that stores disbursement requests.
-- Store Xendit disbursement ids and external ids when requests are created.
-- Validate webhook authenticity before status updates.
-- Make the handler idempotent.
-- Decide whether a failed disbursement should return balance to `saldo_users`.
+The controller validates `external_id` and `status`, finds the withdrawal by
+`external_id`, and calls `WithdrawalService::applyDisbursementState()`, the
+same function `withdrawal:check` uses. It locks the withdrawal and ignores one
+that is no longer `processing`, so a `FAILED` webhook returns the balance once
+even when it is resent. An unknown `external_id` is answered with
+`not_found`.
 
-## Security Requirements
+### Payment Check Cron
 
-Future Xendit webhook endpoints should not use normal user-session authentication.
+`transaction:check-payment` runs every minute (`withoutOverlapping(10)`) and
+asks the Transactions API about at most 20 pending VA invoices per run
+(`config/transaction.php`):
 
-Recommended approach:
+- The first check is 30 minutes after checkout, then every 60 minutes.
+- Invoices without a schedule (older invoices, or invoices created before the
+  migration ran) become due 30 minutes after creation, so checkout does not
+  write the schedule columns.
+- Invoices past `expired_at` are left to `transaction:expire`.
+- The next check time is written when the invoice is claimed, before the HTTP
+  request, so a crashed run does not retry every minute.
+- The command is skipped with a warning until the migration has run.
 
-- Put webhook routes outside normal authenticated user routes.
-- Add dedicated Xendit webhook middleware.
-- Validate Xendit callback token or signature.
-- Reject invalid callbacks before reading or mutating business data.
-- Store enough provider event metadata to debug retries.
+Each run and the check before expiry use at most 20 requests each, so together
+they stay under Xendit's 60 requests per minute per endpoint.
 
-## Future Route Sketch
+### Rollout Per Environment
 
-The final route names can change, but they should be explicit and isolated from normal user APIs.
+1. Add `XENDIT_WEBHOOK_TOKEN` (the business Verification Token) to the
+   environment's `backend.env` and deploy.
+2. Run the migrations.
+3. Fill the "FVA paid" and "Disbursement" webhook URLs in the dashboard of the
+   matching business.
 
-```text
-POST /api/webhook/virtual-accounts/paid
-POST /api/webhook/disbursement/sent
-```
+Until steps 1 and 3 are done, webhooks fail with 401 or are not sent, and the
+safety-net commands confirm the statuses on their own schedule.
 
-Recommended backend pieces:
-
-- `routes/api.php` webhook routes outside the normal user-authenticated API group.
-- `app/Http/Middleware/XenditWebhookMiddleware.php` for token/signature validation.
-- `app/Http/Controllers/Webhook/XenditVirtualAccountController.php`.
-- `app/Http/Controllers/Webhook/XenditDisbursementController.php`.
-- webhook event logging for replay protection and debugging.
-
-## Why This Matters
-
-Without webhook receivers, backend state may depend only on synchronous API responses.
-
-That is risky because payment providers can update asynchronously:
-
-- buyer payment may complete after the checkout request;
-- Xendit may retry callbacks;
-- disbursement status can change after the request is accepted;
-- network failures can hide the final provider state from the application.
-
-## Known Decisions
-
-- This is a general Xendit integration document, not only a webhook document.
-- The webhook endpoint notes do not mean those endpoints currently exist.
-- Transaction UI work does not depend on these endpoints yet.
-- Webhook implementation should be handled as a separate backend task.

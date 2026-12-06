@@ -284,6 +284,26 @@ php artisan outbox:status
 php artisan outbox:publish
 ```
 
+The scheduler also runs the Xendit safety nets (`withdrawal:check`,
+`transaction:expire`, and `transaction:check-payment`). Since TOK-90 a
+simulated VA payment becomes `done` only when the FVA paid webhook arrives.
+Xendit cannot reach `api.ecommerce.dev`, so to receive webhooks locally:
+
+1. Set `XENDIT_WEBHOOK_TOKEN` in `.env` to the Verification Token of the
+   local Test Mode business.
+2. Expose the local API through the ngrok account's static domain:
+   `ngrok http https://api.ecommerce.dev --host-header=api.ecommerce.dev --url=https://<static-domain>`.
+   During TOK-90 QA, Xendit refused the random `*.ngrok-free.app` domain as a
+   private or local address, while the static `*.ngrok-free.dev` domain worked.
+3. In that business's dashboard, open the legacy webhook view (the newer view
+   does not list these events) and set the "FVA paid" webhook URL to
+   `<ngrok-url>/api/webhook/virtual-accounts/paid` and the "Disbursement" URL
+   to `<ngrok-url>/api/webhook/disbursement/sent`.
+
+Without a tunnel, `transaction:check-payment` still completes the invoice
+about 30 minutes after checkout. See
+[Xendit](../application/integrations/xendit.md#webhooks).
+
 Build the buyer catalog index on first setup, after index loss, or after changing
 Laravel-owned Meilisearch settings:
 

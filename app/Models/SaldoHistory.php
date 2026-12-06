@@ -16,6 +16,7 @@ class SaldoHistory extends Model
     protected $fillable = [
         'user_id',
         'transaction_user_id',
+        'transaction_invoice_id',
         'payment_user_id',
         'type',
         'title',

@@ -21,13 +21,19 @@ The backend currently registers:
 | --- | --- | --- |
 | Every minute | `outbox:publish` | Publish due PostgreSQL outbox messages to Redis. |
 | Daily at 02:00 | `outbox:prune --days=7` | Remove published messages older than the retention period. |
+| Every minute | `withdrawal:check` | Safety net for the Disbursement webhook: read the Xendit status of withdrawals still `processing` 30 minutes after creation, then hourly. See [Balance](../application/settings/balance.md#withdrawal-status-checks). |
+| Every minute | `transaction:expire` | Ask Xendit whether a due invoice was paid, then expire the unpaid ones and return their stock. See [Transaction](../application/transaction.md#invoice-expiry). |
+| Every minute | `transaction:check-payment` | Safety net for the FVA paid webhook: ask Xendit about pending VA invoices 30 minutes after checkout, then hourly (TOK-90). See [Xendit](../application/integrations/xendit.md#payment-check-cron). |
 
 Laravel evaluates these schedules with the application timezone from
 `config/app.php`, currently `Asia/Jakarta`. Therefore, the daily prune runs at
 02:00 WIB even when the container or host operating system uses UTC.
 
-Both tasks use overlap protection. The publisher also uses database row
-claiming, so correctness does not depend only on the scheduler cache lock.
+All tasks use overlap protection. The publisher and the per-minute Xendit
+checks also claim database rows, so correctness does not depend only on the
+scheduler cache lock. Each per-minute Xendit command asks about at most 20
+records per run, which keeps them under Xendit's 60 requests per minute per
+endpoint.
 
 Only one scheduler container should be active per environment. Running an
 extra scheduler is not expected deployment topology, although outbox locking
