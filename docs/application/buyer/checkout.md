@@ -405,6 +405,13 @@ strings as received, preserving leading zeros in the VA number. A null or
 empty array payload returns HTTP 400 with `Data Xendit Empty` for an otherwise
 valid checkout.
 
+The invoice is created `pending`. Since TOK-90 it becomes `done` only when
+Xendit confirms the payment: through the FVA paid webhook, or through
+`transaction:check-payment` and the check before `transaction:expire` when the
+webhook is missed. Checkout does not write the payment check schedule; the cron
+treats an invoice without one as due 30 minutes after creation. See
+[Xendit](../integrations/xendit.md#webhooks).
+
 ## Idempotency And Locking
 
 `CheckoutService::generateCheckoutKey()` hashes:
@@ -509,9 +516,9 @@ to trust PostgreSQL while the asynchronous search projection catches up. See
 [Transactional Outbox](../../architecture/outbox.md) for recovery operations.
 
 Stock is decremented before the buyer pays. If the invoice is not paid by
-`expired_at`, `transaction:expire` marks it `expired` and adds the stock back
-about five minutes later. See
-[Transaction](../transaction.md#invoice-expiry).
+`expired_at`, `transaction:expire` first confirms with Xendit that no payment
+arrived, then marks it `expired` and adds the stock back about five minutes
+later. See [Transaction](../transaction.md#invoice-expiry).
 
 ## Known Decisions
 

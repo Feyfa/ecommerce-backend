@@ -44,6 +44,13 @@ class WithdrawalCheckCommandTest extends TestCase
     // Fixed start so every schedule assertion compares exact times.
     private const START_TIME = '2026-11-24 10:00:00';
 
+    // Fast schedule from before TOK-90. The tests below exercise how a check settles a
+    // withdrawal, not the production schedule, so they keep a first check after one minute.
+    private const FAST_BACKOFF_MINUTES = [1, 2, 5, 15, 60];
+
+    // Production schedule since TOK-90: the Disbursement webhook settles first, the cron later.
+    private const PRODUCTION_BACKOFF_MINUTES = [30, 60];
+
     private User $user;
 
     private string $paymentUserId;
@@ -90,7 +97,54 @@ class WithdrawalCheckCommandTest extends TestCase
         // An unexpected lookup then fails on the empty queue instead of reaching Xendit.
         $this->useLookupAnswers([]);
         // --- step 4 - Start without provider answers - end ---
+
+        // --- step 5 - Use the fast check schedule - start ---
+        config(['withdrawal.check_backoff_minutes' => self::FAST_BACKOFF_MINUTES]);
+        // --- step 5 - Use the fast check schedule - end ---
     }
+
+    /* ========== PRODUCTION SCHEDULE START ========== */
+
+    /**
+     * The shipped config waits 30 minutes for the webhook, then checks every hour.
+     *
+     * @return void Fails when the cron would race the Disbursement webhook again.
+     */
+    public function test_production_schedule_lets_the_webhook_settle_first(): void
+    {
+        // --- step 1 - Load the shipped schedule - start ---
+        /** @var array{check_backoff_minutes: list<int>} $shippedConfig */
+        $shippedConfig = require config_path('withdrawal.php');
+
+        $this->assertSame(
+            self::PRODUCTION_BACKOFF_MINUTES,
+            $shippedConfig['check_backoff_minutes'],
+        );
+
+        config(['withdrawal.check_backoff_minutes' => $shippedConfig['check_backoff_minutes']]);
+        // --- step 1 - Load the shipped schedule - end ---
+
+        // --- step 2 - Check the first check waits for the webhook - start ---
+        [$firstDelay, $laterDelay] = self::PRODUCTION_BACKOFF_MINUTES;
+        $withdrawal = $this->holdWithdrawal();
+        $firstCheckAt = CarbonImmutable::parse(self::START_TIME)->addMinutes($firstDelay);
+
+        $this->assertEquals($firstCheckAt, $withdrawal->next_check_at);
+        // --- step 2 - Check the first check waits for the webhook - end ---
+
+        // --- step 3 - Check later checks run hourly - start ---
+        $this->useLookupAnswers([$this->lookupResponse('PENDING')]);
+        $this->travelTo($firstCheckAt);
+        $this->runCheck();
+
+        $this->assertEquals(
+            $firstCheckAt->addMinutes($laterDelay),
+            $withdrawal->refresh()->next_check_at,
+        );
+        // --- step 3 - Check later checks run hourly - end ---
+    }
+
+    /* ========== PRODUCTION SCHEDULE END ========== */
 
     /* ========== XENDIT ANSWERS START ========== */
 
@@ -145,7 +199,9 @@ class WithdrawalCheckCommandTest extends TestCase
     }
 
     /**
-     * Keeps a PENDING withdrawal processing and spaces its checks 1, 2, 5, 15, 60, 60 minutes.
+     * Keeps a PENDING withdrawal processing and spaces its checks by the configured delays.
+     *
+     * Uses the fast schedule (1, 2, 5, 15, 60, 60 minutes) so every delay step is exercised.
      *
      * @return void Each check moves the next check by the configured delay.
      */

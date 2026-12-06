@@ -7,11 +7,18 @@ use App\Models\TransactionInvoice;
 use App\Models\TransactionProduct;
 use App\Models\TransactionUser;
 use App\Models\User;
+use App\Services\XenditService;
 use Carbon\CarbonImmutable;
+use GuzzleHttp\Client;
+use GuzzleHttp\HandlerStack;
+use GuzzleHttp\Promise\Create;
+use GuzzleHttp\Promise\PromiseInterface;
+use GuzzleHttp\Psr7\Response;
 use Illuminate\Database\Connection;
 use Illuminate\Foundation\Testing\DatabaseMigrations;
 use Illuminate\Support\Facades\DB;
 use RuntimeException;
+use Symfony\Component\HttpFoundation\Response as HttpStatus;
 use Tests\TestCase;
 
 /**
@@ -60,6 +67,14 @@ class PostgresTransactionExpiryLockingTest extends TestCase
                 'PostgreSQL transaction expiry test requires a database name with test/testing.'
             );
         }
+
+        // Sejak TOK-90 command menanyakan Xendit sebelum mengedaluwarsakan invoice. Adapter palsu
+        // selalu menjawab "belum dibayar", sehingga test ini tetap menguji lock dan zona waktu.
+        $unpaid = new Response(HttpStatus::HTTP_OK, [], '{"has_more":false,"data":[],"links":[]}');
+        $handler = HandlerStack::create(fn (): PromiseInterface => Create::promiseFor($unpaid));
+        $client = new Client(['handler' => $handler]);
+
+        $this->instance(XenditService::class, new XenditService('test-key', $client));
     }
 
     /**

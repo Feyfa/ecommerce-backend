@@ -99,7 +99,11 @@ class PostgresWithdrawalClaimTest extends TestCase
 
         [$locked, $free] = $this->holdTwoWithdrawals();
 
-        $this->travel(1)->minutes();
+        // Move to the first scheduled check, whatever the configured delay is (30 since TOK-90).
+        /** @var list<int> $backoffMinutes */
+        $backoffMinutes = config('withdrawal.check_backoff_minutes');
+
+        $this->travel($backoffMinutes[0])->minutes();
         // --- step 1 - Hold two committed due withdrawals - end ---
 
         // --- step 2 - Lock the first withdrawal from a second connection - start ---

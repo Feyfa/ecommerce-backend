@@ -9,6 +9,13 @@ use App\Models\TransactionProduct;
 use App\Models\TransactionUser;
 use App\Models\User;
 use App\Services\OutboxRecorderService;
+use App\Services\XenditService;
+use GuzzleHttp\Client;
+use GuzzleHttp\Exception\ConnectException;
+use GuzzleHttp\HandlerStack;
+use GuzzleHttp\Promise\Create;
+use GuzzleHttp\Promise\PromiseInterface;
+use GuzzleHttp\Psr7\Response;
 use Illuminate\Console\Scheduling\Event;
 use Illuminate\Console\Scheduling\Schedule;
 use Illuminate\Database\Events\QueryExecuted;
@@ -16,6 +23,9 @@ use Illuminate\Database\Migrations\Migration;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
+use Psr\Http\Message\RequestInterface;
+use Symfony\Component\HttpFoundation\Response as HttpStatus;
 use Tests\TestCase;
 
 /**
@@ -35,6 +45,119 @@ class TransactionExpiryCommandTest extends TestCase
 
     // Masih di dalam masa tenggang 5 menit.
     private const MINUTES_WITHIN_GRACE = 2;
+
+    private const INVOICE_PRICE = 50000;
+
+    /** @var list<RequestInterface> Pertanyaan ke Transactions API yang dikirim command. */
+    private array $lookups = [];
+
+    /**
+     * Memasang Xendit palsu yang menjawab semua VA belum dibayar.
+     *
+     * Sejak TOK-90 command menanyakan Xendit sebelum mengedaluwarsakan invoice. Tanpa adapter
+     * palsu, test akan mengirim request ke Xendit sungguhan.
+     *
+     * @return void Setiap test mulai dengan jawaban "belum dibayar".
+     */
+    protected function setUp(): void
+    {
+        parent::setUp();
+
+        $this->answerLookupsWith(fn (): Response => $this->transactionsResponse([]));
+    }
+
+    /* ========== CEK PEMBAYARAN SEBELUM KEDALUWARSA START ========== */
+
+    /**
+     * Memastikan invoice yang ternyata sudah dibayar diselesaikan, bukan dikedaluwarsakan.
+     *
+     * @return void Kegagalan dinyatakan lewat assertion.
+     */
+    public function test_invoice_paid_at_provider_is_completed_instead_of_expired(): void
+    {
+        // --- step 1 - siapkan invoice yang dibayar tapi webhook-nya hilang - start ---
+        ['invoice' => $invoice, 'product' => $product] = $this->createInvoiceWithOwnProduct(
+            TransactionInvoice::STATUS_PENDING,
+            Carbon::now()->subMinutes(self::MINUTES_PAST_GRACE),
+        );
+
+        $this->answerLookupsWith(fn (): Response => $this->transactionsResponse([
+            $this->paymentRow('SUCCESSFUL', $invoice),
+        ]));
+        // --- step 1 - siapkan invoice yang dibayar tapi webhook-nya hilang - end ---
+
+        // --- step 2 - jalankan command - start ---
+        $this->artisan('transaction:expire')
+            ->expectsOutputToContain('selected=1 expired=0 skipped=0 paid=1 unconfirmed=0')
+            ->assertSuccessful();
+        // --- step 2 - jalankan command - end ---
+
+        // --- step 3 - periksa invoice selesai dan stok tetap terpotong - start ---
+        $invoice->refresh();
+
+        $this->assertSame(TransactionInvoice::STATUS_DONE, $invoice->status);
+        $this->assertNull($invoice->stock_restored_at);
+        $this->assertSame(self::STOCK_AFTER_CHECKOUT, $product->refresh()->stock);
+        // --- step 3 - periksa invoice selesai dan stok tetap terpotong - end ---
+    }
+
+    /**
+     * Memastikan jawaban Xendit yang tidak pasti tidak pernah mengedaluwarsakan invoice.
+     *
+     * @return void Kegagalan dinyatakan lewat assertion.
+     */
+    public function test_unanswered_provider_check_keeps_the_invoice_for_the_next_run(): void
+    {
+        // --- step 1 - siapkan invoice dan Xendit yang timeout - start ---
+        ['invoice' => $invoice, 'product' => $product] = $this->createInvoiceWithOwnProduct(
+            TransactionInvoice::STATUS_PENDING,
+            Carbon::now()->subMinutes(self::MINUTES_PAST_GRACE),
+        );
+
+        $this->answerLookupsWith(function (RequestInterface $request): never {
+            throw new ConnectException('cURL error 28: Operation timed out', $request);
+        });
+        // --- step 1 - siapkan invoice dan Xendit yang timeout - end ---
+
+        // --- step 2 - jalankan command - start ---
+        $this->artisan('transaction:expire')
+            ->expectsOutputToContain('selected=1 expired=0 skipped=0 paid=0 unconfirmed=1')
+            ->assertSuccessful();
+        // --- step 2 - jalankan command - end ---
+
+        // --- step 3 - periksa invoice dan stok tidak berubah - start ---
+        $this->assertSame(TransactionInvoice::STATUS_PENDING, $invoice->refresh()->status);
+        $this->assertSame(self::STOCK_AFTER_CHECKOUT, $product->refresh()->stock);
+        // --- step 3 - periksa invoice dan stok tidak berubah - end ---
+    }
+
+    /**
+     * Memastikan pertanyaan ke Xendit memakai referensi invoice yang sedang diproses.
+     *
+     * @return void Kegagalan dinyatakan lewat assertion.
+     */
+    public function test_provider_is_asked_about_the_invoice_reference(): void
+    {
+        // --- step 1 - jalankan kedaluwarsa untuk satu invoice - start ---
+        $invoice = $this->createInvoice(
+            TransactionInvoice::STATUS_PENDING,
+            Carbon::now()->subMinutes(self::MINUTES_PAST_GRACE),
+            [[$this->createProduct(), 1]],
+        );
+
+        $this->artisan('transaction:expire')->assertSuccessful();
+        // --- step 1 - jalankan kedaluwarsa untuk satu invoice - end ---
+
+        // --- step 2 - periksa referensi yang ditanyakan - start ---
+        $this->assertCount(1, $this->lookups);
+
+        parse_str($this->lookups[0]->getUri()->getQuery(), $query);
+
+        $this->assertSame($invoice->payment_reference, $query['reference_id'] ?? null);
+        // --- step 2 - periksa referensi yang ditanyakan - end ---
+    }
+
+    /* ========== CEK PEMBAYARAN SEBELUM KEDALUWARSA END ========== */
 
     /* ========== KEDALUWARSA DAN STOK START ========== */
 
@@ -420,8 +543,9 @@ class TransactionExpiryCommandTest extends TestCase
             'payment_slug' => 'bca',
             'payment_name' => 'BCA Virtual Account',
             'payment_account' => '381659999000002',
-            'payment_reference' => 'va-bca-reference',
-            'price' => 50000,
+            // Unik per invoice, karena Xendit ditanya lewat referensi ini.
+            'payment_reference' => 'va-bca-'.Str::lower((string) Str::ulid()),
+            'price' => self::INVOICE_PRICE,
             'status' => $status,
             'expired_at' => $expiredAt->format('Y-m-d H:i:s'),
         ]);
@@ -453,6 +577,61 @@ class TransactionExpiryCommandTest extends TestCase
         // --- step 2 - buat transaksi seller dan produknya - end ---
 
         return $invoice;
+    }
+
+    /**
+     * Mengganti adapter Xendit dengan jawaban palsu dan mencatat setiap pertanyaan.
+     *
+     * @param  callable(RequestInterface): Response  $answer  Jawaban untuk setiap request.
+     *
+     * @return void Container memberikan adapter ini ke command berikutnya.
+     */
+    private function answerLookupsWith(callable $answer): void
+    {
+        $this->lookups = [];
+
+        $handler = function (RequestInterface $request) use ($answer): PromiseInterface {
+            $this->lookups[] = $request;
+
+            return Create::promiseFor($answer($request));
+        };
+        $client = new Client(['handler' => HandlerStack::create($handler)]);
+
+        $this->instance(XenditService::class, new XenditService('test-key', $client));
+    }
+
+    /**
+     * Membungkus baris transaksi dalam bentuk respons List Transactions.
+     *
+     * @param  list<array<string, mixed>>  $rows  Baris transaksi.
+     *
+     * @return Response HTTP 200 dengan `has_more`, `data`, dan `links`.
+     */
+    private function transactionsResponse(array $rows): Response
+    {
+        $body = json_encode(['has_more' => false, 'data' => $rows, 'links' => []]);
+
+        return new Response(HttpStatus::HTTP_OK, [], (string) $body);
+    }
+
+    /**
+     * Membuat satu baris pembayaran VA seperti hasil probe TOK-90.
+     *
+     * @param  string  $status  Status transaksi, `SUCCESSFUL` untuk pembayaran yang berhasil.
+     * @param  TransactionInvoice  $invoice  Invoice pemilik VA.
+     *
+     * @return array<string, mixed> Baris transaksi tanpa data rekening.
+     */
+    private function paymentRow(string $status, TransactionInvoice $invoice): array
+    {
+        return [
+            'product_id' => 'f68-payment-expiry',
+            'type' => 'PAYMENT',
+            'status' => $status,
+            'channel_category' => 'VIRTUAL_ACCOUNT',
+            'reference_id' => $invoice->payment_reference,
+            'amount' => self::INVOICE_PRICE,
+        ];
     }
 
     /* ========== TEST HELPERS END ========== */

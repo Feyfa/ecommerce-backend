@@ -16,10 +16,11 @@ class TransactionInvoice extends Model
     // Belum dibayar dan masih bisa dibayar sampai `expired_at`.
     public const STATUS_PENDING = 'pending';
 
-    // Sudah dibayar lewat simulasi pembayaran VA.
+    // Pembayaran VA sudah dikonfirmasi Xendit lewat webhook, cron, atau cek sebelum expire.
     public const STATUS_DONE = 'done';
 
-    // Lewat batas bayar tanpa pembayaran; tidak pernah berubah menjadi `done`.
+    // Lewat batas bayar tanpa pembayaran yang tercatat; tidak pernah berubah menjadi `done`.
+    // Pembayaran yang baru tercatat sesudahnya dikembalikan ke saldo buyer.
     public const STATUS_EXPIRED = 'expired';
 
     protected $table = 'transaction_invoices';
@@ -47,6 +48,8 @@ class TransactionInvoice extends Model
         'alamat_buyer_latitude' => 'float',
         'alamat_buyer_longitude' => 'float',
         'stock_restored_at' => 'datetime',
+        'paid_at' => 'datetime',
+        'late_payment_refunded_at' => 'datetime',
     ];
 
     /**

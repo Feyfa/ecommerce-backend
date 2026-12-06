@@ -11,7 +11,6 @@ use App\Services\XenditService;
 use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Validator;
 
 class PaymentController extends Controller
@@ -314,13 +313,16 @@ class PaymentController extends Controller
     }
 
     /**
-     * Menjalankan simulasi pembayaran virtual account untuk kebutuhan pengujian.
+     * Meminta Xendit menyimulasikan pembayaran virtual account untuk kebutuhan pengujian.
      *
      * Identitas user dan tipe string input diperiksa sebelum ownership, status pending, serta expiry
      * invoice. Input non-string menghasilkan 422; kegagalan bisnis/provider mempertahankan 400.
-     * Provider fixed VA dipanggil dan invoice baru ditandai done setelah simulasi berhasil, hanya
-     * kalau invoice masih pending saat itu; invoice yang kedaluwarsa selama Xendit diproses
-     * ditolak dengan 400 dan dicatat critical.
+     *
+     * Sejak TOK-90 endpoint ini tidak lagi menandai invoice `done`. Jawaban simulasi Xendit hanya
+     * tanda terima ("is currently being processed"), bukan bukti pembayaran tercatat. Invoice
+     * menjadi `done` lewat webhook FVA paid, atau lewat cron jaring pengaman bila webhook hilang,
+     * persis seperti pembayaran sungguhan dari bank. Dengan begitu jalur yang diuji sehari-hari
+     * sama dengan jalur produksi, dan webhook yang rusak langsung terlihat saat QA.
      *
      * @param  Request  $request  Request terautentikasi beserta payload dan metadata operasi.
      *
@@ -389,62 +391,7 @@ class PaymentController extends Controller
         }
         // --- step 4 - proses pembayaran virtual account - end ---
 
-        // --- step 5 - perbarui status invoice transaksi - start ---
-        // Hanya invoice yang masih pending yang boleh menjadi done. `transaction:expire` bisa
-        // mengedaluwarsakan invoice ini selama Xendit diproses, dan stoknya sudah dikembalikan.
-        // Tanpa syarat ini invoice expired berubah menjadi done, lalu stok yang sama terjual dua
-        // kali. Masa tenggang di config/transaction.php membuat kondisi ini praktis tidak terjadi.
-        $paidRows = TransactionInvoice::query()
-            ->whereKey($transactionInvoice->id)
-            ->where('status', TransactionInvoice::STATUS_PENDING)
-            ->update(['status' => TransactionInvoice::STATUS_DONE]);
-        // --- step 5 - perbarui status invoice transaksi - end ---
-
-        if ($paidRows === 0) {
-            return $this->respondToClosedInvoicePayment($transactionInvoice);
-        }
-
-        return response()->json(['status' => 'success', 'message' => 'Success Charge Virtual Account']);
-    }
-
-    /**
-     * Menangani simulasi yang berhasil di Xendit untuk invoice yang sudah tidak pending.
-     *
-     * Invoice yang sudah done dibayar oleh request lain, jadi hasilnya tetap sukses. Invoice yang
-     * kedaluwarsa di tengah simulasi sudah dibayar di Xendit tetapi stoknya sudah dikembalikan,
-     * sehingga dicatat critical untuk ditangani manual; data rekening tidak ikut dicatat.
-     *
-     * @param  TransactionInvoice  $transactionInvoice  Invoice yang dibaca sebelum Xendit.
-     *
-     * @return JsonResponse Sukses untuk invoice done, atau 400 untuk invoice yang kedaluwarsa.
-     */
-    private function respondToClosedInvoicePayment(
-        TransactionInvoice $transactionInvoice,
-    ): JsonResponse {
-        // --- step 1 - baca status terbaru - start ---
-        $currentStatus = TransactionInvoice::query()
-            ->whereKey($transactionInvoice->id)
-            ->value('status');
-        // --- step 1 - baca status terbaru - end ---
-
-        if ($currentStatus === TransactionInvoice::STATUS_DONE) {
-            return response()->json([
-                'status' => 'success',
-                'message' => 'Success Charge Virtual Account',
-            ]);
-        }
-
-        // --- step 2 - catat pembayaran untuk invoice yang sudah ditutup - start ---
-        Log::critical('Virtual account payment reached an invoice that is no longer pending.', [
-            'transaction_invoice_id' => $transactionInvoice->id,
-            'status' => $currentStatus,
-            'payment_reference' => $transactionInvoice->payment_reference,
-        ]);
-        // --- step 2 - catat pembayaran untuk invoice yang sudah ditutup - end ---
-
-        return response()->json([
-            'status' => 'error',
-            'message' => 'Nomor Virtual Account Ini Sudah Expired',
-        ], 400);
+        // Status invoice sengaja tidak diubah di sini; konfirmasinya datang dari webhook Xendit.
+        return response()->json(['status' => 'success', 'message' => 'Pembayaran Sedang Diproses']);
     }
 }

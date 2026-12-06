@@ -14,7 +14,6 @@ use GuzzleHttp\Handler\MockHandler;
 use GuzzleHttp\HandlerStack;
 use GuzzleHttp\Psr7\Request;
 use Illuminate\Foundation\Testing\RefreshDatabase;
-use Illuminate\Support\Facades\Log;
 use Mockery\MockInterface;
 use Tests\TestCase;
 
@@ -231,103 +230,53 @@ class PaymentControllerTest extends TestCase
         foreach ([150000.0, 150000.75, null] as $price) {
             $invoice = $this->invoice($user, $price);
             $this->postJson('/api/payment/simulate/charge-virtual-account', ['payment_slug' => 'bca', 'payment_account' => '001234'])->assertOk();
-            $this->assertSame('done', $invoice->fresh()->status);
+            $this->assertSame('pending', $invoice->fresh()->status);
+
+            // The webhook would confirm it; settle it here so the next pending invoice is used.
+            $invoice->update(['status' => TransactionInvoice::STATUS_DONE]);
         }
     }
 
     /**
-     * Confirms provider failure preserves status and success marks the owned invoice done.
+     * Confirms provider failure preserves status and success leaves confirmation to the webhook.
+     *
+     * Since TOK-90 the simulation never marks the invoice done; the FVA paid webhook or the
+     * payment check cron does, as for a real bank payment.
      *
      * @return void Provider calls use the expected integer amount without any external HTTP.
      */
-    public function test_simulation_preserves_provider_failure_and_success_behavior(): void
+    public function test_simulation_keeps_failure_and_leaves_payment_to_the_webhook(): void
     {
+        // --- step 1 - Queue a provider failure and a provider success - start ---
         $user = User::factory()->create();
         $this->actingAs($user);
         $invoice = $this->invoice($user);
         $this->mock(XenditService::class, function (MockInterface $mock): void {
-            $mock->shouldReceive('simulateVirtualAccountFixed')->with('reference', 150000)->once()->andReturn(['status' => 'error', 'message' => 'Provider unavailable']);
-            $mock->shouldReceive('simulateVirtualAccountFixed')->with('reference', 150000)->once()->andReturn(['status' => 'success']);
+            $mock->shouldReceive('simulateVirtualAccountFixed')
+                ->with('reference', 150000)
+                ->once()
+                ->andReturn(['status' => 'error', 'message' => 'Provider unavailable']);
+            $mock->shouldReceive('simulateVirtualAccountFixed')
+                ->with('reference', 150000)
+                ->once()
+                ->andReturn(['status' => 'success']);
         });
         $input = ['payment_slug' => 'bca', 'payment_account' => '001234'];
-        $this->postJson('/api/payment/simulate/charge-virtual-account', $input)->assertStatus(400)->assertJsonPath('message', 'Provider unavailable');
+        // --- step 1 - Queue a provider failure and a provider success - end ---
+
+        // --- step 2 - Check the failure keeps the invoice pending - start ---
+        $this->postJson('/api/payment/simulate/charge-virtual-account', $input)
+            ->assertStatus(400)
+            ->assertJsonPath('message', 'Provider unavailable');
         $this->assertSame('pending', $invoice->fresh()->status);
-        $this->postJson('/api/payment/simulate/charge-virtual-account', $input)->assertOk()->assertJsonPath('message', 'Success Charge Virtual Account');
-        $this->assertSame('done', $invoice->fresh()->status);
-    }
+        // --- step 2 - Check the failure keeps the invoice pending - end ---
 
-    /**
-     * Confirms an invoice expired while Xendit was processing never becomes done.
-     *
-     * @return void The scheduler already returned the stock, so the payment is rejected and logged.
-     */
-    public function test_simulation_does_not_pay_an_invoice_expired_during_the_provider_call(): void
-    {
-        // --- step 1 - Expire the invoice while the fake provider runs - start ---
-        $user = User::factory()->create();
-        $this->actingAs($user);
-        $invoice = $this->invoice($user);
-        Log::spy();
-
-        $this->mock(XenditService::class, function (MockInterface $mock) use ($invoice): void {
-            $mock->shouldReceive('simulateVirtualAccountFixed')->once()->andReturnUsing(
-                function () use ($invoice): array {
-                    $invoice->update(['status' => TransactionInvoice::STATUS_EXPIRED]);
-
-                    return ['status' => 'success'];
-                },
-            );
-        });
-        // --- step 1 - Expire the invoice while the fake provider runs - end ---
-
-        // --- step 2 - Simulate the payment - start ---
-        $response = $this->postJson(
-            '/api/payment/simulate/charge-virtual-account',
-            ['payment_slug' => 'bca', 'payment_account' => '001234'],
-        );
-        // --- step 2 - Simulate the payment - end ---
-
-        // --- step 3 - Check the invoice stayed expired - start ---
-        $response->assertStatus(400)
-            ->assertJsonPath('message', 'Nomor Virtual Account Ini Sudah Expired');
-        $this->assertSame(TransactionInvoice::STATUS_EXPIRED, $invoice->fresh()->status);
-        Log::shouldHaveReceived('critical')->once();
-        // --- step 3 - Check the invoice stayed expired - end ---
-    }
-
-    /**
-     * Confirms a simulation that finds the invoice already paid by another request still succeeds.
-     *
-     * @return void The invoice stays done and nothing is logged as critical.
-     */
-    public function test_simulation_accepts_an_invoice_paid_by_another_request(): void
-    {
-        // --- step 1 - Pay the invoice while the fake provider runs - start ---
-        $user = User::factory()->create();
-        $this->actingAs($user);
-        $invoice = $this->invoice($user);
-        Log::spy();
-
-        $this->mock(XenditService::class, function (MockInterface $mock) use ($invoice): void {
-            $mock->shouldReceive('simulateVirtualAccountFixed')->once()->andReturnUsing(
-                function () use ($invoice): array {
-                    $invoice->update(['status' => TransactionInvoice::STATUS_DONE]);
-
-                    return ['status' => 'success'];
-                },
-            );
-        });
-        // --- step 1 - Pay the invoice while the fake provider runs - end ---
-
-        // --- step 2 - Simulate the payment and check the result - start ---
-        $this->postJson(
-            '/api/payment/simulate/charge-virtual-account',
-            ['payment_slug' => 'bca', 'payment_account' => '001234'],
-        )->assertOk()->assertJsonPath('message', 'Success Charge Virtual Account');
-
-        $this->assertSame(TransactionInvoice::STATUS_DONE, $invoice->fresh()->status);
-        Log::shouldNotHaveReceived('critical');
-        // --- step 2 - Simulate the payment and check the result - end ---
+        // --- step 3 - Check the success waits for the webhook - start ---
+        $this->postJson('/api/payment/simulate/charge-virtual-account', $input)
+            ->assertOk()
+            ->assertJsonPath('message', 'Pembayaran Sedang Diproses');
+        $this->assertSame(TransactionInvoice::STATUS_PENDING, $invoice->fresh()->status);
+        // --- step 3 - Check the success waits for the webhook - end ---
     }
 
     /**
